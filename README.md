@@ -13,7 +13,7 @@ Every AI model has blind spots. Claude Octopus supports twelve external provider
 <p align="center">
   <a href="https://claude.ai"><img src="https://img.shields.io/badge/Claude-Built_with_AI-c96442?logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEyIDJhMTAgMTAgMCAxIDAgMCAyMCAxMCAxMCAwIDAgMCAwLTIwbTAgMS44YTEuMiAxLjIgMCAwIDEgLjg1LjM1bDEuNSA0LjVhLjYuNiAwIDAgMCAuMzUuMzVsNC41IDEuNWExLjIgMS4yIDAgMCAxIDAgMi4yN2wtNC41IDEuNWEuNi42IDAgMCAwLS4zNS4zNWwtMS41IDQuNWExLjIgMS4yIDAgMCAxLTIuMjcgMGwtMS41LTQuNWEuNi42IDAgMCAwLS4zNS0uMzVsLTQuNS0xLjVhMS4yIDEuMiAwIDAgMSAwLTIuMjdsNC41LTEuNWEuNi42IDAgMCAwIC4zNS0uMzVsMS41LTQuNUExLjIgMS4yIDAgMCAxIDEyIDMuOCIvPjwvc3ZnPg==&labelColor=333" alt="Built with Claude"></a>
   <a href="https://github.com/nyldn/claude-octopus/actions/workflows/test.yml"><img src="https://github.com/nyldn/claude-octopus/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/Version-11.26.0-blue" alt="Version 11.26.0">
+  <img src="https://img.shields.io/badge/Version-11.31.3-blue" alt="Version 11.31.3">
   <img src="https://img.shields.io/badge/Claude_Code-v2.1.14+_required-blueviolet" alt="Requires Claude Code v2.1.14+">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
@@ -36,24 +36,83 @@ Every AI model has blind spots. Claude Octopus supports twelve external provider
 
 ## What's New
 
-Select another OpenAI-compatible vendor through an explicit custom preset in the
-[tool-loop helper](docs/PROVIDERS.md#explicit-custom-presets-in-the-tool-loop-helper).
-Each preset keeps its own endpoint, credential and model allowlist. Orchestration
-seat registration and cost reporting are separate from this helper interface.
+[Council](docs/COUNCIL.md#claude-seat-prompt-caching) can opt native Claude
+seats into prompt cache isolation and records usage when a seat returns an
+error. If a provider becomes unavailable before making edits, Develop can
+retry the review correction with another allowed provider. Quick Mode
+summaries identify the exact task commit, and Design Lineage keeps designs
+saved in the same second.
+Debate saves each run separately, and Factory reports an error if it cannot
+save its report or record completion.
 
-Claude Code discovers native workflow skills, while Codex loads its adapted
-skills. Existing names, aliases and explicit invocation controls remain available.
+Discover shows the full path to the current research report, including after a
+resume. Intent contracts retain who does the work and who decides whether to
+proceed. Parallel Agents warns when Claude Code needs an update and can continue
+with a ready non-Claude provider.
 
-Debate requires two successful external advisors on Codex. An allowed native
-Sonnet task on Claude Code counts only after it completes with a usable round
-artifact. Define stops when required state saves fail, and research prompts keep
-full ticket and probe IDs in their results.
+Codex CLI 0.171.0 and later can pin GPT-6.2 Sol or Astra explicitly.
+Automatic provider routing keeps its existing defaults.
 
-See [workflow recovery](docs/WORKFLOW-METHODS.md#review-and-compaction-recovery)
-and [plugin compatibility](docs/PLUGIN-COMPATIBILITY.md).
+Discover validates external links in fresh shells before fetching them. Expert
+Review keeps valid verdicts when verifier replies include extra metadata. Doc
+Sync records changed documentation and checks in the open pull request.
+
+Design Lineage can find designs saved from Codex, including in projects
+without Git history. The `octopus-security-audit` skill checks local Codex
+skills and plugin metadata in Deep mode. The Parallel migration example uses
+`/octo:parallel` in Claude Code and `$flow-parallel` in Codex.
+
+LiteLLM chat stays eligible when the optional model-list probe receives HTTP
+403. Deliver requires its validated report before marking work complete or
+posting a PR summary. Content Pipeline generates interview questions directly in
+the workflow.
+
+Discover shows provider availability once and keeps the session ID visible.
+Research lists Antigravity once and reports the depth actually used. On Linux, the
+scoped Codex refinement judge can start from both native and npm installs.
+Workflow state saves report write failures and preserve concurrent updates.
+If a save fails to refresh the backup, Octopus keeps the last good copy.
+
+Define names the provider that wrote its consensus. Status shows saved workflow
+progress with project persistence disabled. Debate asks an advisor to expand a
+thin answer once and checks the reply before using it in synthesis.
+
+Workflow state recovery keeps separate backups when multiple recoveries happen
+in the same second. See [workflow state recovery](docs/TROUBLESHOOTING.md#workflow-state-recovery)
+for what Octopus preserves when it finds invalid saved data. Design critiques
+respect your provider allowlist. Code Review uses the selected reviewer route
+and credits only providers that contributed.
+Fable reports whether retries are enabled and shows the effective effort ceiling.
+
+Ship reviews the committed delivery diff. Spec carries the same research run
+across shell calls, and Codex Knowledge Work mode saves overrides on older
+configurations.
+
+Develop can use an explicitly named plan outside the project and checks
+that the reviewed plan stays the same before implementation. It accepts
+provider task plans with omitted empty scope lists. Work Slicing uses the
+project's tracker and preserves the remaining work if filing stops partway.
+Content Pipeline reads PDF page ranges with the host's document reader and
+asks for text when it cannot extract those pages.
+
+Octopus uses the provider's reported quota reset to decide when to retry.
+Debate checks whether Sonnet can join before dispatch, and the Council verdict
+starter reads the run you select. Develop explains why it rejected a fallback
+task plan, and Visual Feedback sends new component work to Develop.
+
+Spec and Staged Review use fresh readers for key checks. Design Lineage can
+compare saved designs with current code and flags incomplete revision history.
+Design Shotgun counts usable directions. Resume reads saved project state
+through the installed helper, and Define checks its validated report before
+recording completion.
+
+Workflow updates preserve saved state when the backup path is unusable. Spec
+reports failed saves and tells you where to find an already published draft.
+Writing Plans shows the absolute path of a saved draft on Claude Code and
+Codex.
 
 <!-- BEGIN CURRENT RELEASE -->
-> 🆕 **v11.26.0 — Custom provider presets in the tool helper, native skills and debate advisor checks.**
+> 🆕 **v11.31.3 — Preserve workflow backups and report permissions, flag invalid timing and unknown blockers, and catch incomplete Parallel plans.**
 >
 > **Default roster:** Claude Opus 5.5 leads architecture, planning, security reasoning, and final judgment; GPT-5.6 Sol is the independent implementation/review peer; Claude Sonnet 5.5 is the standard Claude seat; Fable 5.1 remains an opt-in judgment escalation. Existing model pins and provider configuration still win. See [the routing strategy](docs/MODEL-ROUTING-STRATEGY.md).
 <!-- END CURRENT RELEASE -->
@@ -76,7 +135,7 @@ and [plugin compatibility](docs/PLUGIN-COMPATIBILITY.md).
 
 | Version | Best Features |
 |---------|--------------|
-| **v11.26.0** (new) | Custom provider presets in the tool helper, native skills and debate advisor checks. |
+| **v11.31.3** (new) | Preserve workflow backups and report permissions, flag invalid timing and unknown blockers, and catch incomplete Parallel plans. |
 | **v9.50** | **Claude Code 2026 compatibility layer** — routines manifest (schedule + GitHub-event automations), SubagentStop quality/cost gate, `/octo:usage` cost attribution, `worktree.bgIsolation` opt-out, Claude Agent SDK seat (introduced with Opus 4.8 and now following the current Opus 5 default), starter skills pack, `/plugin browse` manifest with projected context cost. |
 | **v9.41** | **`/octo:council`** promoted to first-class workflow — structured multi-LLM deliberation with goal modes, adversarial/red-team styles, benchmark-aware persona routing, quorum and critical-veto gates, budget preflight, and gated worktree handoff for approved implementation plans. |
 | **v9** | Up to 10 external provider integrations (Codex, Antigravity CLI, Copilot, Qwen, Ollama, Perplexity, OpenRouter, OrcaRouter, OpenCode, and Grok) alongside the Claude Code host. Structured provider debates and configurable multi-LLM councils. Explicit-only activation by default, with an optional smart router. Agent summary tables show which providers actually contributed. Provider-aware prompt preflight prevents silent oversize failures. Research breadth modes fan out light, standard, or exhaustive investigations. Setup aliases and fuzzy `/octo:*` corrections reduce command friction. Opt-in discipline gates and token compression. Two-stage review. Circuit breakers with automatic provider recovery inside active workflows. Cursor + OpenCode + Codex cross-compatibility. `bin/octopus` CLI. 182 Claude Code capability flags through v2.1.219, including Opus 5, Sonnet 5, and dynamic workflow awareness. |
@@ -554,7 +613,7 @@ Four structured phases adapted from the UK Design Council's methodology:
 
 | Phase | Command | What happens |
 |-------|---------|-------------|
-| Discover | `/octo:discover` | Multi-AI research and broad exploration |
+| Discover | `/octo:discover` | Multi-AI research with a saved synthesis for later phases |
 | Define | `/octo:define` | Requirements clarification with consensus |
 | Develop | `/octo:develop` | Implementation with quality gates |
 | Deliver | `/octo:deliver` | Adversarial review and go/no-go scoring |
@@ -865,6 +924,10 @@ Design-review seats and synthesis use versioned JSON v1 contracts for all model-
 ### Tangle adaptive coding supervision
 
 Tangle coding agents are unbounded by default at the wall-clock layer and use a progress-aware stall watchdog. Users can still set an explicit absolute timeout. See [Tangle adaptive coding supervision](docs/tangle-adaptive-timeouts.md).
+
+When a running Develop subtask stops on a quota or authentication error,
+Tangle can retry it on an available, allowed provider. The replacement picks up
+the partial edits in the same worktree.
 
 ### Tangle reconsideration JSON contract
 

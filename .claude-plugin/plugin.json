@@ -1,7 +1,7 @@
 {
   "name": "octo",
-  "version": "11.26.0",
-  "description": "v11.26.0 \u2014 Custom provider presets in the tool helper, native skills and debate advisor checks. Run /octo:setup.",
+  "version": "11.31.3",
+  "description": "v11.31.3 \u2014 Preserve workflow backups and report permissions, flag invalid timing and unknown blockers, and catch incomplete Parallel plans. Run /octo:setup.",
   "author": {
     "name": "nyldn",
     "url": "https://github.com/nyldn"

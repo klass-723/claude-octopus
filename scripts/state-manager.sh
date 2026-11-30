@@ -80,37 +80,128 @@ success() {
     echo -e "${GREEN}SUCCESS:${NC} $1"
 }
 
+# All JSON mutations hold the same directory lock through publication. The
+# writer's subshell owns descriptor 9, so every exit releases the lock.
+state_writer_lock() {
+    exec 9< "$STATE_DIR" || return 1
+    python3 -I - <<'LOCK'
+import fcntl
+import sys
+import time
+
+deadline = time.monotonic() + 10
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit("ERROR: Timed out waiting for the workflow state writer")
+        time.sleep(0.05)
+LOCK
+}
+
+# Status 1 means corrupt data. Other failures leave the saved file in place.
+# Validate and optionally emit the same bytes, even if a writer replaces the path.
+validate_state_json() {
+    local validator_status=0
+    python3 -I - "$1" "${2:-}" <<'PY' || validator_status=$?
+import json
+import os
+import subprocess
+import sys
+
+
+def reject_non_json_number(value):
+    raise ValueError(value)
+
+
+try:
+    with open(sys.argv[1], "rb") as state:
+        data = state.read()
+    # jq replaces malformed UTF-8 and accepts some non-JSON number literals.
+    # Validate the document syntax before checking the shape with jq.
+    json.loads(
+        data.decode("utf-8-sig"),
+        parse_constant=reject_non_json_number,
+        parse_int=str,
+        parse_float=str,
+    )
+    result = subprocess.run(
+        ["jq", "-eRs", '(try fromjson catch null) | type == "object"'],
+        input=data,
+        stdout=subprocess.PIPE,
+    )
+    if result.returncode == 1 and result.stdout == b"false\n":
+        sys.exit(os.EX_DATAERR)
+    if result.returncode != 0 or result.stdout != b"true\n":
+        sys.exit(2)
+    if sys.argv[2] == "print":
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+except ValueError:
+    sys.exit(os.EX_DATAERR)
+except (OSError, RecursionError, MemoryError):
+    sys.exit(2)
+PY
+    # Only EX_DATAERR is an explicit corruption verdict. A crashed interpreter
+    # can also exit 1, so propagate it as a validator failure instead.
+    case "$validator_status" in
+        0) return 0 ;;
+        65) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# The caller holds the state-directory lock from name selection through the move.
+archive_corrupt_state() {
+    local backup_timestamp recovery_file archive_number=0
+    backup_timestamp="$(date +%s)" || return 1
+    recovery_file="${STATE_FILE}.corrupt.${backup_timestamp}"
+    while [[ -e "$recovery_file" || -L "$recovery_file" ]]; do
+        archive_number=$((archive_number + 1))
+        recovery_file="${STATE_FILE}.corrupt.${backup_timestamp}.${archive_number}"
+    done
+    mv "$STATE_FILE" "$recovery_file"
+}
+
 # Initialize state file with default structure
-init_state() {
-    # Create directory if it doesn't exist
-    mkdir -p "$STATE_DIR"
-    mkdir -p "$STATE_DIR/context"
-    mkdir -p "$STATE_DIR/summaries"
-    mkdir -p "$STATE_DIR/quick"
+init_state() (
+    mkdir -p "$STATE_DIR" || return 1
+    state_writer_lock || return 1
+    if [[ ( -e "$STATE_FILE" || -L "$STATE_FILE" ) && ! -f "$STATE_FILE" ]]; then
+        printf 'ERROR: State destination is not a regular file: %s\n' "$STATE_FILE" >&2
+        return 1
+    fi
+    mkdir -p "$STATE_DIR/context" "$STATE_DIR/summaries" "$STATE_DIR/quick" || return 1
 
     # If state file already exists, validate it
     if [ -f "$STATE_FILE" ]; then
-        if jq empty "$STATE_FILE" 2>/dev/null; then
+        if validate_state_json "$STATE_FILE"; then
             success "State file already exists and is valid"
             return 0
-        else
-            warning "State file is corrupted, backing up and recreating"
-            mv "$STATE_FILE" "${STATE_FILE}.corrupt.$(date +%s)"
+        elif [[ "$?" -ne 1 ]]; then
+            error "Could not validate workflow state: $STATE_FILE"
         fi
+        warning "State file is corrupted, backing up and recreating"
+        archive_corrupt_state || return 1
     fi
 
     # Generate a stable project ID without assuming GNU md5sum is installed.
-    local project_id
-    project_id="$(state_project_id "${OCTOPUS_STATE_PROJECT_ROOT:-$PWD}")"
+    local project_id session_start
+    project_id="$(state_project_id "${OCTOPUS_STATE_PROJECT_ROOT:-$PWD}")" || return 1
+    [[ -n "$project_id" ]] || return 1
+    session_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
 
-    # Create initial state
-    cat > "$STATE_FILE" <<EOF
+    # Prepare the JSON before publishing it so readers see a complete file.
+    local initial_state
+    initial_state="$(cat <<EOF
 {
   "version": "1.0.0",
   "project_id": "$project_id",
   "current_workflow": null,
   "current_phase": null,
-  "session_start": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "session_start": "$session_start",
   "decisions": [],
   "blockers": [],
   "context": {
@@ -131,257 +222,302 @@ init_state() {
   }
 }
 EOF
-
+)" || return 1
+    atomic_write "$initial_state" || return 1
     success "Initialized state file at $STATE_FILE"
+)
+
+# Only an absent path qualifies for the missing-state defaults.
+state_file_missing() {
+    [[ ! -e "$STATE_FILE" && ! -L "$STATE_FILE" ]]
 }
 
-# Read and display current state
+# Emit the validated bytes. Writers consume these bytes under the directory
+# lock so jq cannot silently normalize invalid input during an update.
 read_state() {
-    if [ ! -f "$STATE_FILE" ]; then
+    if state_file_missing; then
         error "State file not found. Run 'init_state' first."
     fi
+    [[ -f "$STATE_FILE" ]] || error "State destination is not a regular file: $STATE_FILE"
 
-    if ! jq empty "$STATE_FILE" 2>/dev/null; then
+    if validate_state_json "$STATE_FILE" print; then
+        return 0
+    elif [[ "$?" -eq 1 ]]; then
         error "State file is corrupted"
+    else
+        error "Could not validate workflow state: $STATE_FILE"
     fi
-
-    cat "$STATE_FILE"
 }
 
 # Get current phase
 get_current_phase() {
-    if [ ! -f "$STATE_FILE" ]; then
+    if state_file_missing; then
         echo "null"
         return
     fi
 
-    jq -r '.current_phase // "null"' "$STATE_FILE"
+    read_state | jq -r '.current_phase // "null"'
 }
 
 # Get current workflow
 get_current_workflow() {
-    if [ ! -f "$STATE_FILE" ]; then
+    if state_file_missing; then
         echo "null"
         return
     fi
 
-    jq -r '.current_workflow // "null"' "$STATE_FILE"
+    read_state | jq -r '.current_workflow // "null"'
 }
 
 # Atomic write helper (prevents corruption)
 atomic_write() {
-    local content="$1"
-    local temp_file="${STATE_FILE}.tmp.$$"
+    local content="$1" temp_file
+    if [[ -f "$STATE_FILE" && ( -e "$BACKUP_FILE" || -L "$BACKUP_FILE" ) ]]; then
+        if [[ -L "$BACKUP_FILE" || ! -f "$BACKUP_FILE" ]]; then
+            printf 'ERROR: State backup destination is not a regular file: %s\n' "$BACKUP_FILE" >&2
+            return 1
+        fi
+        if [[ ! -w "$BACKUP_FILE" ]]; then
+            printf 'ERROR: State backup destination is not writable: %s\n' "$BACKUP_FILE" >&2
+            return 1
+        fi
+    fi
 
-    # Write to temp file
-    echo "$content" > "$temp_file"
-
-    # Validate JSON
-    if ! jq empty "$temp_file" 2>/dev/null; then
+    temp_file="$(mktemp "${STATE_FILE}.tmp.XXXXXX")" || return 1
+    if ! printf '%s\n' "$content" > "$temp_file" ||
+       ! validate_state_json "$temp_file"; then
         rm -f "$temp_file"
-        error "Generated invalid JSON, write aborted"
+        printf '%s\n' 'ERROR: Could not prepare valid workflow state JSON' >&2
+        return 1
     fi
+    if [[ -f "$STATE_FILE" ]]; then
+        local backup_temp
+        backup_temp="$(mktemp "${BACKUP_FILE}.tmp.XXXXXX")" || {
+            rm -f "$temp_file"
+            return 1
+        }
+        # A failed copy must leave the previous recovery file intact.
+        if ! cp "$STATE_FILE" "$backup_temp" ||
+           ! python3 -I - "$backup_temp" "$BACKUP_FILE" <<'PY'
+import os
+import stat
+import sys
 
-    # Backup current state
-    if [ -f "$STATE_FILE" ]; then
-        cp "$STATE_FILE" "$BACKUP_FILE"
+candidate, backup = sys.argv[1:]
+try:
+    try:
+        mode = os.lstat(backup).st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            sys.exit(f"ERROR: State backup destination is not a regular file: {backup}")
+        # Root can bypass mode checks, so require explicit permission from the owner.
+        # Non-root users can still write through group or other permissions.
+        write_bits = stat.S_IWUSR
+        if os.geteuid() != 0:
+            write_bits |= stat.S_IWGRP | stat.S_IWOTH
+        if not mode & write_bits or not os.access(backup, os.W_OK):
+            sys.exit(f"ERROR: State backup destination is not writable: {backup}")
+    os.replace(candidate, backup)
+except OSError as exc:
+    sys.exit(f"ERROR: Could not publish workflow state backup: {exc}")
+PY
+        then
+            rm -f "$backup_temp" "$temp_file"
+            return 1
+        fi
     fi
-
-    # Atomic move
-    mv "$temp_file" "$STATE_FILE"
+    if ! mv "$temp_file" "$STATE_FILE"; then
+        rm -f "$temp_file"
+        return 1
+    fi
 }
 
 # Set current workflow and phase
-set_current_workflow() {
+set_current_workflow() (
     local workflow="$1"
     local phase="${2:-null}"
 
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
+    state_writer_lock || return 1
 
     local updated
-    updated=$(jq --arg workflow "$workflow" --arg phase "$phase" \
-        '.current_workflow = $workflow | .current_phase = $phase' \
-        "$STATE_FILE")
+    updated=$(read_state | jq --arg workflow "$workflow" --arg phase "$phase" \
+        '.current_workflow = $workflow | .current_phase = $phase') || return 1
 
-    atomic_write "$updated"
+    atomic_write "$updated" || return 1
     success "Set current workflow to '$workflow', phase to '$phase'"
-}
+)
 
 # Write a decision
-write_decision() {
+write_decision() (
     local phase="$1"
     local decision="$2"
     local rationale="$3"
     local commit="${4:-$(git rev-parse HEAD 2>/dev/null || echo 'none')}"
 
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
+    state_writer_lock || return 1
 
-    local decision_obj
+    local decision_obj day
+    day="$(date -u +%Y-%m-%d)" || return 1
     decision_obj=$(jq -n \
         --arg phase "$phase" \
         --arg decision "$decision" \
         --arg rationale "$rationale" \
-        --arg date "$(date -u +%Y-%m-%d)" \
+        --arg date "$day" \
         --arg commit "$commit" \
-        '{phase: $phase, decision: $decision, rationale: $rationale, date: $date, commit: $commit}')
+        '{phase: $phase, decision: $decision, rationale: $rationale, date: $date, commit: $commit}') || return 1
 
     local updated
-    updated=$(jq --argjson decision "$decision_obj" \
-        '.decisions += [$decision]' \
-        "$STATE_FILE")
+    updated=$(read_state | jq --argjson decision "$decision_obj" \
+        '.decisions += [$decision]') || return 1
 
-    atomic_write "$updated"
+    atomic_write "$updated" || return 1
     success "Recorded decision for phase '$phase'"
-}
+)
 
 # Write a blocker
-write_blocker() {
+write_blocker() (
     local description="$1"
     local phase="$2"
     local status="${3:-active}"
 
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
+    state_writer_lock || return 1
 
-    local blocker_obj
+    local blocker_obj day
+    day="$(date -u +%Y-%m-%d)" || return 1
     blocker_obj=$(jq -n \
         --arg description "$description" \
         --arg phase "$phase" \
         --arg status "$status" \
-        --arg created "$(date -u +%Y-%m-%d)" \
-        '{description: $description, phase: $phase, status: $status, created: $created}')
+        --arg created "$day" \
+        '{description: $description, phase: $phase, status: $status, created: $created}') || return 1
 
     local updated
-    updated=$(jq --argjson blocker "$blocker_obj" \
-        '.blockers += [$blocker]' \
-        "$STATE_FILE")
+    updated=$(read_state | jq --argjson blocker "$blocker_obj" \
+        '.blockers += [$blocker]') || return 1
 
-    atomic_write "$updated"
+    atomic_write "$updated" || return 1
     success "Recorded blocker for phase '$phase'"
-}
+)
 
 # Update blocker status
-update_blocker_status() {
+update_blocker_status() (
     local description="$1"
     local new_status="$2"
 
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
+    state_writer_lock || return 1
 
     local updated
-    updated=$(jq --arg desc "$description" --arg status "$new_status" \
-        '(.blockers[] | select(.description == $desc) | .status) = $status' \
-        "$STATE_FILE")
+    updated=$(read_state | jq --arg desc "$description" --arg status "$new_status" \
+        'if any(.blockers[]; .description == $desc) then
+             (.blockers[] | select(.description == $desc) | .status) = $status
+         else
+             error("No workflow blocker matches that description")
+         end') || return 1
 
-    atomic_write "$updated"
+    atomic_write "$updated" || return 1
     success "Updated blocker status to '$new_status'"
-}
+)
 
 # Update phase context
-update_context() {
+update_context() (
     local phase="$1"
     local context="$2"
 
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
+    state_writer_lock || return 1
 
     local updated
-    updated=$(jq --arg phase "$phase" --arg context "$context" \
-        '.context[$phase] = $context' \
-        "$STATE_FILE")
+    updated=$(read_state | jq --arg phase "$phase" --arg context "$context" \
+        '.context[$phase] = $context') || return 1
 
-    atomic_write "$updated"
+    atomic_write "$updated" || return 1
     success "Updated context for phase '$phase'"
-}
+)
 
 # Get phase context
 get_context() {
     local phase="$1"
 
-    if [ ! -f "$STATE_FILE" ]; then
+    if state_file_missing; then
         echo "null"
         return
     fi
 
-    jq -r --arg phase "$phase" '.context[$phase] // "null"' "$STATE_FILE"
+    read_state | jq -r --arg phase "$phase" '.context[$phase] // "null"'
 }
 
 # Update metrics
-update_metrics() {
+update_metrics() (
     local metric_type="$1"
     local value="$2"
 
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
+    state_writer_lock || return 1
 
     local updated
     case "$metric_type" in
         "phases_completed")
-            updated=$(jq '.metrics.phases_completed += 1' "$STATE_FILE")
+            updated=$(read_state | jq '.metrics.phases_completed += 1') || return 1
             ;;
         "execution_time")
-            updated=$(jq --argjson time "$value" \
-                '.metrics.total_execution_time_minutes += $time' \
-                "$STATE_FILE")
+            updated=$(read_state | jq --arg time "$value" '
+                def finite_number: type == "number" and isfinite and (isnan | not);
+                # fromjson accepts forms such as +1 and .5 outside the JSON grammar.
+                def json_number: test("\\A[ \t\r\n]*-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?[ \t\r\n]*\\z");
+                ($time | if json_number then fromjson else null end) as $minutes
+                | if ($minutes | finite_number | not) then
+                    error("Expected finite minutes for execution time")
+                  else
+                    .metrics.total_execution_time_minutes += $minutes
+                    | if (.metrics.total_execution_time_minutes | finite_number) then .
+                      else error("Execution time total is out of range") end
+                  end
+            ') || return 1
             ;;
         "provider")
             local provider="$value"
-            updated=$(jq --arg provider "$provider" \
-                '.metrics.provider_usage[$provider] += 1' \
-                "$STATE_FILE")
+            updated=$(read_state | jq --arg provider "$provider" \
+                '.metrics.provider_usage[$provider] += 1') || return 1
             ;;
         *)
             error "Unknown metric type: $metric_type"
             ;;
     esac
 
-    atomic_write "$updated"
+    atomic_write "$updated" || return 1
     success "Updated metric '$metric_type'"
-}
+)
 
 # Get all decisions for a phase
 get_decisions() {
     local phase="${1:-all}"
 
-    if [ ! -f "$STATE_FILE" ]; then
+    if state_file_missing; then
         echo "[]"
         return
     fi
 
     if [ "$phase" = "all" ]; then
-        jq -r '.decisions' "$STATE_FILE"
+        read_state | jq -r '.decisions'
     else
-        jq -r --arg phase "$phase" '.decisions[] | select(.phase == $phase)' "$STATE_FILE"
+        read_state | jq -r --arg phase "$phase" '.decisions[] | select(.phase == $phase)'
     fi
 }
 
 # Get active blockers
 get_active_blockers() {
-    if [ ! -f "$STATE_FILE" ]; then
+    if state_file_missing; then
         echo "[]"
         return
     fi
 
-    jq -r '.blockers[] | select(.status == "active")' "$STATE_FILE"
+    read_state | jq -r '.blockers[] | select(.status == "active")'
 }
 
 # Display state summary
 show_summary() {
-    if [ ! -f "$STATE_FILE" ]; then
-        error "State file not found. Run 'init_state' first."
-    fi
-
     local summary
-    summary=$(jq -ser '
-        if length != 1 then error("Expected one state document") else .[0] end |
+    summary=$(read_state | jq -er '
         if (.blockers | type) != "array" then error("Expected a blocker array") else . end |
         [
         "=== Claude Octopus State Summary ===", "",
@@ -399,33 +535,72 @@ show_summary() {
         "    - Claude: \(.metrics.provider_usage.claude)", "",
         "Decisions: \(.decisions | length)",
         "Active Blockers: \([.blockers[] | select(.status == "active")] | length)"
-    ] | .[]' "$STATE_FILE") || return 1
+    ] | .[]') || return 1
     printf '%s\n' "$summary"
 }
 
+publish_state_md() {
+    python3 -I - "$1" 3<&0 <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+from tempfile import TemporaryDirectory
+
+report = Path(sys.argv[1])
+try:
+    with os.fdopen(3, "rb") as rendered:
+        content = rendered.read()
+    try:
+        previous = report.lstat()
+    except FileNotFoundError:
+        # Stage under the state directory so its default ACL reaches the new report.
+        with TemporaryDirectory(prefix=f"{report.name}.tmp.", dir=report.parent) as staging:
+            candidate = Path(staging) / "report"
+            candidate.write_bytes(content)
+            os.link(candidate, report)
+    else:
+        if not stat.S_ISREG(previous.st_mode):
+            sys.exit(f"ERROR: State report destination is not a writable regular file: {report}")
+        # Refresh the existing inode so permission changes stay with the report.
+        fd = os.open(report, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "wb") as current:
+            if not os.path.samestat(os.fstat(fd), previous):
+                sys.exit(f"ERROR: State report changed during publication: {report}")
+            current.write(content)
+            current.truncate()
+except OSError as exc:
+    sys.exit(f"ERROR: Could not publish workflow state report: {exc}")
+PY
+}
+
 # v8.14.0: Generate human-readable STATE.md from state.json
-write_state_md() {
-    if [ ! -f "$STATE_FILE" ]; then
+write_state_md() (
+    if state_file_missing; then
         return 0
     fi
 
-    local state_md="$STATE_DIR/STATE.md"
+    state_writer_lock || return 1
+
+    local state_json state_md="$STATE_DIR/STATE.md"
+    state_json=$(read_state) || return 1
     local wf ph start pc et
 
-    wf=$(jq -r '.current_workflow // "none"' "$STATE_FILE")
-    ph=$(jq -r '.current_phase // "none"' "$STATE_FILE")
-    start=$(jq -r '.session_start // "unknown"' "$STATE_FILE")
-    pc=$(jq -r '.metrics.phases_completed // 0' "$STATE_FILE")
-    et=$(jq -r '.metrics.total_execution_time_minutes // 0' "$STATE_FILE")
+    wf=$(jq -r '.current_workflow // "none"' <<< "$state_json") || return 1
+    ph=$(jq -r '.current_phase // "none"' <<< "$state_json") || return 1
+    start=$(jq -r '.session_start // "unknown"' <<< "$state_json") || return 1
+    pc=$(jq -r '.metrics.phases_completed // 0' <<< "$state_json") || return 1
+    et=$(jq -r '.metrics.total_execution_time_minutes // 0' <<< "$state_json") || return 1
 
     local provider_usage decisions active_blockers phase_context
 
-    provider_usage=$(jq -r '.metrics.provider_usage | to_entries[] | "- **\(.key):** \(.value) calls"' "$STATE_FILE" 2>/dev/null || echo "None tracked.")
-    decisions=$(jq -r '.decisions[] | "- [\(.phase)] \(.decision) — \(.rationale) (\(.date))"' "$STATE_FILE" 2>/dev/null || echo "None yet.")
-    active_blockers=$(jq -r '.blockers[] | select(.status == "active") | "- [\(.phase)] \(.description) (since \(.created))"' "$STATE_FILE" 2>/dev/null || echo "None.")
-    phase_context=$(jq -r '.context | to_entries[] | select(.value != null) | "### \(.key | ascii_upcase)\n\(.value)\n"' "$STATE_FILE" 2>/dev/null || echo "No context captured yet.")
+    provider_usage=$(jq -r '.metrics.provider_usage | to_entries[] | "- **\(.key):** \(.value) calls"' <<< "$state_json" 2>/dev/null || echo "None tracked.")
+    decisions=$(jq -r '.decisions[] | "- [\(.phase)] \(.decision) — \(.rationale) (\(.date))"' <<< "$state_json" 2>/dev/null || echo "None yet.")
+    active_blockers=$(jq -r '.blockers[] | select(.status == "active") | "- [\(.phase)] \(.description) (since \(.created))"' <<< "$state_json" 2>/dev/null || echo "None.")
+    phase_context=$(jq -r '.context | to_entries[] | select(.value != null) | "### \(.key | ascii_upcase)\n\(.value)\n"' <<< "$state_json" 2>/dev/null || echo "No context captured yet.")
 
-    cat > "$state_md" << STATEMD
+    local rendered_report
+    if ! rendered_report=$(cat << STATEMD
 # Project State
 
 **Last updated:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -452,12 +627,17 @@ $active_blockers
 
 ## Phase Context
 
-$(echo -e "$phase_context")
+$phase_context
 
 ## Recent Structured Decisions
 $(if [[ -f "${STATE_DIR}/../.octo/decisions.md" ]]; then tail -60 "${STATE_DIR}/../.octo/decisions.md" 2>/dev/null || echo "No structured decisions recorded."; else echo "No structured decisions recorded."; fi)
 STATEMD
-}
+    ); then
+        return 1
+    fi
+
+    publish_state_md "$state_md" <<< "$rendered_report"
+)
 
 # Main command dispatcher
 main() {
@@ -545,6 +725,7 @@ Commands:
   get_context <phase>                         Get phase context
   update_metrics <type> <value>               Update metrics
                                               Types: phases_completed, execution_time, provider
+                                              execution_time takes finite JSON minutes
   get_decisions [phase]                       Get decisions (all or by phase)
   get_active_blockers                         Get active blockers
   show_summary                                Display state summary

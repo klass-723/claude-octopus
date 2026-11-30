@@ -2,30 +2,535 @@
 
 ## [Unreleased]
 
+## [11.31.3] - 2026-11-30
+
+### Fixed
+
+- Workflow saves keep the last good backup if copying the current state fails.
+  ([#1500](https://github.com/nyldn/claude-octopus/pull/1500))
+- Workflow execution-time updates reject invalid numbers and totals that are
+  out of range. ([#1501](https://github.com/nyldn/claude-octopus/pull/1501))
+- Updating a blocker with an unknown description reports the error and
+  preserves both the saved state and its backup.
+  ([#1502](https://github.com/nyldn/claude-octopus/pull/1502))
+- Parallel stops before cross-checking a work breakdown with no work packages
+  or with missing, invalid, or duplicate package IDs.
+  ([#1503](https://github.com/nyldn/claude-octopus/pull/1503))
+- Markdown state export reports unusable saved state paths and preserves the
+  existing report's access controls during refresh. Sessions warn when a
+  report cannot refresh. ([#1495](https://github.com/nyldn/claude-octopus/pull/1495))
+
+These fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.31.2] - 2026-11-29
+
+### Fixed
+
+- Workflow updates report an unusable backup path and preserve the saved state
+  so you can correct the path and retry.
+  ([#1496](https://github.com/nyldn/claude-octopus/pull/1496))
+- Spec stops when it cannot publish the draft or record required workflow state.
+  If the draft was already published, Spec reports its location and the failed
+  operation. ([#1497](https://github.com/nyldn/claude-octopus/pull/1497))
+- Writing Plans resolves a draft path on Claude Code and Codex. It reports the
+  absolute path after saving and shows the draft in the conversation when
+  saving fails. ([#1498](https://github.com/nyldn/claude-octopus/pull/1498))
+
+These fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.31.1] - 2026-11-29
+
+### Fixed
+
+- Workflow state recovery validates the saved UTF-8 file before archiving it.
+  If validation cannot run, the original stays in place.
+  ([#1488](https://github.com/nyldn/claude-octopus/pull/1488))
+- Workflow updates report invalid saved state and preserve the original file
+  and its backup.
+  ([#1491](https://github.com/nyldn/claude-octopus/pull/1491))
+- Workflow queries report corrupt or unusable saved state before returning
+  phase, decision, or summary data.
+  ([#1492](https://github.com/nyldn/claude-octopus/pull/1492))
+- Markdown export preserves the last `STATE.md` report when it cannot validate
+  the saved JSON.
+  ([#1493](https://github.com/nyldn/claude-octopus/pull/1493))
+- Context checks and cost estimates use corrected OpenAI API metadata for
+  GPT-5.4 and GPT-5.5, including their Pro versions. Dated snapshots keep their
+  exact model ID when explicitly selected. GPT-5.5 Pro estimates account for
+  the higher rates on requests above 272,000 input tokens.
+  ([#1489](https://github.com/nyldn/claude-octopus/pull/1489))
+
+The workflow state fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.31.0] - 2026-11-29
+
 ### Added
 
-- Council seat prompts limit reading to the files and diffs the council
-  supplies and cited files opened to check a finding, instead of exploring the
-  repository. Set `OCTOPUS_COUNCIL_BOUNDED_READING=0` to drop the instruction.
+- Spec asks a fresh reader to restate the draft and flag gaps before handoff.
+  Staged Review assigns its spec check to a separate reader. Design Lineage
+  can compare the latest saved design in each chain with the current code.
+  Review Response records a decision for each finding and escalates after
+  one re-review round. ([#1477](https://github.com/nyldn/claude-octopus/pull/1477))
+
+### Fixed
+
+- Design Shotgun counts usable design directions and keeps the run incomplete
+  when fewer than the requested number arrived.
+  ([#1484](https://github.com/nyldn/claude-octopus/pull/1484))
+- Design Lineage reads revision links from frontmatter and reports missing or
+  cyclic revisions as incomplete history.
+  ([#1485](https://github.com/nyldn/claude-octopus/pull/1485))
+- Resume uses the installed project-state helper on Claude Code and Codex.
+  ([#1486](https://github.com/nyldn/claude-octopus/pull/1486))
+- Define leaves the phase incomplete if it cannot read the validated report.
+  ([#1487](https://github.com/nyldn/claude-octopus/pull/1487))
+
+These fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.8] - 2026-11-28
+
+### Fixed
+
+- Debate reports whether Sonnet can join before dispatch and names the host or
+  provider allowlist when it cannot. ([#1478](https://github.com/nyldn/claude-octopus/pull/1478))
+- The Council verdict starter reads the summary you select, even when there is
+  a newer run. ([#1481](https://github.com/nyldn/claude-octopus/pull/1481))
+- Octopus retries providers after their reported quota reset, with a one-minute
+  buffer. When the reset time is unavailable, the configured quota cooldown
+  applies. ([#1476](https://github.com/nyldn/claude-octopus/pull/1476))
+- Develop identifies the rule or subtask that caused it to reject a fallback
+  task plan. Debug mode retains a size-limited local copy of rejected output.
+  ([#1475](https://github.com/nyldn/claude-octopus/pull/1475))
+- Visual Feedback hands off new component work to Develop on Claude Code and
+  Codex. ([#1482](https://github.com/nyldn/claude-octopus/pull/1482))
+
+The Debate, Council, and Visual Feedback fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.7] - 2026-11-28
+
+### Fixed
+
+- Develop reviews a plan explicitly stored outside the project and checks that
+  its contents match before implementation. Embrace restores the Grasp result
+  and its original results directory together when resuming.
+  ([#1466](https://github.com/nyldn/claude-octopus/pull/1466))
+- Work Slicing files and resumes work in the confirmed project tracker.
+  If filing stops partway, it keeps existing ticket IDs and distinguishes
+  missing dependencies from work already filed.
+  ([#1472](https://github.com/nyldn/claude-octopus/pull/1472),
+  part of [#1304](https://github.com/nyldn/claude-octopus/issues/1304))
+- Develop treats omitted empty read, write, or create lists in structured task
+  plans as empty. Coding tasks still require a write or create target.
+  ([#1474](https://github.com/nyldn/claude-octopus/pull/1474))
+- Content Pipeline uses the host's PDF reader for page ranges and asks for text
+  when the requested pages cannot be extracted.
+  ([#1479](https://github.com/nyldn/claude-octopus/pull/1479),
+  part of [#1304](https://github.com/nyldn/claude-octopus/issues/1304))
+
+## [11.30.6] - 2026-11-28
+
+### Fixed
+
+- Ship audits the committed delivery diff without including artifacts from
+  earlier workflow runs. ([#1469](https://github.com/nyldn/claude-octopus/pull/1469))
+- Spec keeps the same research run and feature selection across shell calls,
+  including when verifying the completed research.
+  ([#1470](https://github.com/nyldn/claude-octopus/pull/1470))
+- Codex users can set or query Knowledge Work mode from the installed skill.
+  Mode changes persist on older configurations, and failed writes are reported.
+  ([#1471](https://github.com/nyldn/claude-octopus/pull/1471))
+
+These fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.5] - 2026-11-27
+
+### Fixed
+
+- Workflow state recovery keeps every corrupt-state backup, even when two
+  recoveries occur in the same second.
+  ([#1462](https://github.com/nyldn/claude-octopus/pull/1462))
+- Design critiques use the project's provider allowlist. When no external
+  reviewer is eligible, the design workflow can continue with the host review.
+  ([#1463](https://github.com/nyldn/claude-octopus/pull/1463))
+- Code Review uses the selected host and reviewer route and credits only
+  providers that returned a usable review in its PR comments.
+  ([#1467](https://github.com/nyldn/claude-octopus/pull/1467))
+- Fable workflow guidance respects the Claude SDK retry opt-out. The terminal
+  banner shows whether retries are enabled and displays the effective effort
+  ceiling.
+  ([#1465](https://github.com/nyldn/claude-octopus/pull/1465))
+
+These fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+### Tests
+
+- Wait for both Council workers to start before testing interruption cleanup.
+  ([#1464](https://github.com/nyldn/claude-octopus/pull/1464))
+
+## [11.30.4] - 2026-11-27
+
+### Fixed
+
+- Define credits the provider that wrote the consensus in its report and summary.
+  ([#1458](https://github.com/nyldn/claude-octopus/pull/1458))
+- Status shows the saved workflow, phase, and active blockers from the current
+  checkout even when project persistence is disabled.
+  ([#1459](https://github.com/nyldn/claude-octopus/pull/1459))
+- Debate requests one elaboration from a low-scoring advisor, checks the reply,
+  and reports failed quality gates before synthesis.
+  ([#1460](https://github.com/nyldn/claude-octopus/pull/1460))
+
+These workflow fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.3] - 2026-11-27
+
+### Fixed
+
+- Discover shows one provider availability banner and includes the session ID
+  on supported hosts. ([#1452](https://github.com/nyldn/claude-octopus/pull/1452),
+  [#1454](https://github.com/nyldn/claude-octopus/pull/1454))
+- The Linux Codex refinement judge starts its scoped sandbox for native and
+  npm installs. ([#1453](https://github.com/nyldn/claude-octopus/pull/1453))
+- Workflow state saves report initialization and write failures, retain a
+  corrupt file when backup fails, and preserve concurrent metric updates.
+  ([#1454](https://github.com/nyldn/claude-octopus/pull/1454))
+- Research task progress shows the effective quick, standard, or deep intensity.
+  ([#1455](https://github.com/nyldn/claude-octopus/pull/1455))
+- The Research provider banner lists Antigravity once on Claude Code and Codex.
+  ([#1456](https://github.com/nyldn/claude-octopus/pull/1456))
+
+These workflow fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.2] - 2026-11-26
+
+### Fixed
+
+- LiteLLM stays eligible for chat dispatch when the optional model-list
+  probe receives HTTP 403. HTTP 401 still reports invalid credentials and HTTP
+  429 still reports quota. ([#1449](https://github.com/nyldn/claude-octopus/pull/1449),
+  [#1448](https://github.com/nyldn/claude-octopus/issues/1448))
+
+- Deliver stops before recording completion or posting a PR summary when it
+  cannot read the workflow's validated report.
+  ([#1447](https://github.com/nyldn/claude-octopus/pull/1447))
+
+- Content Pipeline generates interview questions within the workflow and lists
+  installed skill integrations.
+  ([#1450](https://github.com/nyldn/claude-octopus/pull/1450))
+
+The Deliver and Content Pipeline fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.1] - 2026-11-26
+
+### Fixed
+
+- The Deep audit skill checks local Codex skills for selected shell patterns
+  and lists plugin and marketplace metadata paths for supply-chain review.
+  ([#1444](https://github.com/nyldn/claude-octopus/pull/1444))
+
+- Design Lineage finds designs saved from Codex and uses a consistent
+  `no-branch` label when a project has no Git history.
+  ([#1445](https://github.com/nyldn/claude-octopus/pull/1445))
+
+- The Parallel migration example uses `/octo:parallel` in Claude Code and
+  `$flow-parallel` in Codex.
+  ([#1443](https://github.com/nyldn/claude-octopus/pull/1443))
+
+These fixes address parts of [#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.30.0] - 2026-11-26
+
+### Added
+
+- Choose GPT-6.2 Sol or Astra explicitly with Codex CLI 0.171.0 or later.
+  Existing automatic routes and saved pins keep their current behavior.
+  ([#1440](https://github.com/nyldn/claude-octopus/pull/1440))
+
+### Fixed
+
+- Council verifies large source quotes with less repeated scanning.
+  ([#1440](https://github.com/nyldn/claude-octopus/pull/1440))
+
+- Discover loads its link validation helpers in a fresh shell and stops
+  processing a source if validation or fetching fails.
+  ([#1437](https://github.com/nyldn/claude-octopus/pull/1437))
+
+- Expert Review keeps valid verdicts when a verifier adds extra metadata.
+  ([#1439](https://github.com/nyldn/claude-octopus/pull/1439),
+  [#1438](https://github.com/nyldn/claude-octopus/issues/1438))
+
+- Doc Sync adds or updates its summary in the current pull request and scans
+  the outgoing description before publishing it.
+  ([#1441](https://github.com/nyldn/claude-octopus/pull/1441))
+
+## [11.29.3] - 2026-11-25
+
+### Fixed
+
+- Discover keeps the current report path through validation and resume, then
+  shares the full path with the findings.
+  ([#1435](https://github.com/nyldn/claude-octopus/pull/1435))
+
+- Intent contracts save task allocation and escalation decisions. A pending
+  decision preserves the intent already recorded in the plan.
+  ([#1432](https://github.com/nyldn/claude-octopus/pull/1432))
+
+- Parallel Agents warns when Claude Code is outdated and continues when a
+  non-Claude provider is ready.
+  ([#1434](https://github.com/nyldn/claude-octopus/pull/1434))
+
+## [11.29.2] - 2026-11-25
+
+### Fixed
+
+- Develop can retry a subtask on an allowed provider after a quota or
+  authentication failure, keeping partial edits in the same worktree.
+  ([#1391](https://github.com/nyldn/claude-octopus/pull/1391))
+
+- Parallel stops before launching workers when a work package is missing its
+  instructions or launch script.
+  ([#1428](https://github.com/nyldn/claude-octopus/pull/1428))
+
+- Parallel checks the work breakdown before execution and stops if its
+  packages, waves, or dependencies are invalid.
+  ([#1429](https://github.com/nyldn/claude-octopus/pull/1429))
+
+- Factory keeps evidence separate for runs started in the same second and
+  stops before parsing the spec if it cannot create the run directory.
+  ([#1430](https://github.com/nyldn/claude-octopus/pull/1430))
+
+- The Factory command and skill require explicit cost approval before
+  dispatching providers. Declining or skipping approval stops the run.
+  ([#1431](https://github.com/nyldn/claude-octopus/pull/1431))
+
+- OpenCode uses available models for its free and research routes and
+  reports estimated token costs for paid models. OpenRouter uses Sonnet 4.6
+  for its standard routes. Existing saved model choices are preserved.
+  ([#1418](https://github.com/nyldn/claude-octopus/pull/1418))
+
+## [11.29.1] - 2026-11-25
+
+### Fixed
+
+- Parallel stops at work breakdown validation when the file is missing or
+  unreadable, or contains invalid JSON.
+  ([#1417](https://github.com/nyldn/claude-octopus/pull/1417))
+
+- Parallel explicitly loads Octopus in each Claude Code worker, including
+  workers started from a Codex installation. If the plugin directory cannot be
+  verified, Parallel marks the work package failed before creating a branch.
+  ([#1420](https://github.com/nyldn/claude-octopus/pull/1420))
+
+- Staged Review gives every reviewer the same complete staged diff, even when
+  the host runs its shell commands in fresh sessions.
+  ([#1421](https://github.com/nyldn/claude-octopus/pull/1421))
+
+- Spec distinguishes providers that need setup from missing providers and stops
+  if its readiness check fails.
+  ([#1424](https://github.com/nyldn/claude-octopus/pull/1424))
+
+- Cost projections use valid metrics even when some records are malformed.
+  With too little data, the report shows known spend or says the projection is
+  unavailable. Budget warnings use the same cent precision as displayed totals.
+  ([#1426](https://github.com/nyldn/claude-octopus/pull/1426))
+
+## [11.29.0] - 2026-11-25
+
+### Added
+
+- Council offers opt-in prompt cache isolation for native Claude seats.
+  ([#1388](https://github.com/nyldn/claude-octopus/pull/1388))
+
+### Fixed
+
+- Council records available Claude usage and cost for error results and
+  excludes failed seats from the round's answers.
+  ([#1388](https://github.com/nyldn/claude-octopus/pull/1388))
+
+- Quick Mode summaries record the task request and report the exact task
+  commit, including the first commit in a repository.
+  ([#1423](https://github.com/nyldn/claude-octopus/pull/1423))
+
+- Design Lineage preserves earlier documents when several designs are saved
+  for the same branch in the same second.
+  ([#1422](https://github.com/nyldn/claude-octopus/pull/1422))
+
+- Factory stops with an error if it cannot write its report or record the run
+  as completed. A report already saved stays available in the run folder.
+  ([#1419](https://github.com/nyldn/claude-octopus/pull/1419))
+
+- Develop retries a review correction with an allowed provider when the
+  original provider becomes unavailable before changing files.
+  ([#1386](https://github.com/nyldn/claude-octopus/pull/1386))
+
+- Debate gives each run its own folder so a second debate in the same session
+  preserves the first debate's context, state, and round notes.
+  ([#1416](https://github.com/nyldn/claude-octopus/pull/1416))
+
+The Design Lineage, Factory, Debate and Quick Mode fixes address parts of
+the runtime follow-up in [#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.28.2] - 2026-11-24
+
+### Fixed
+
+- Develop can move a subtask to an allowed fallback provider when its assigned
+  provider's circuit opens or quota runs out before launch. Review corrections
+  also select an available, allowed implementer before dispatch. Other spawn
+  failures still stop the run.
+  ([#1380](https://github.com/nyldn/claude-octopus/pull/1380))
+- Verification checks the synthesis written by the current run before
+  reporting completion. Explicit reuse still checks the selected saved result.
+  ([#1413](https://github.com/nyldn/claude-octopus/pull/1413))
+- Status reads saved project state through the installed plugin, including in
+  projects without a local copy of the state helper.
+  ([#1414](https://github.com/nyldn/claude-octopus/pull/1414),
+  [#1304](https://github.com/nyldn/claude-octopus/issues/1304))
+
+## [11.28.1] - 2026-11-24
+
+### Fixed
+
+- Discover saves the synthesis summary and context before marking the phase
+  complete. If either write fails, the workflow stops for recovery.
+  ([#1410](https://github.com/nyldn/claude-octopus/pull/1410))
+- Bounded Tangle lets implementers use an existing default pnpm 10 store for
+  offline installs. It gives pnpm private temporary storage for bookkeeping
+  and keeps the cached packages read-only. All required packages must already
+  be cached. See [bounded Tangle store requirements](docs/PROVIDERS.md#codex-in-bounded-tangle-runs).
+  ([#1382](https://github.com/nyldn/claude-octopus/pull/1382))
+- The Copilot skill skips Copilot-specific steps when the CLI is missing and
+  lets the rest of the workflow continue.
+  ([#1411](https://github.com/nyldn/claude-octopus/pull/1411),
+  [#1304](https://github.com/nyldn/claude-octopus/issues/1304))
+
+## [11.28.0] - 2026-11-24
+
+### Added
+
+- Council seat prompts limit reading to files and diffs named in the task or
+  supplied by Council, plus cited files opened to check a specific finding.
+  Set `OCTOPUS_COUNCIL_BOUNDED_READING=0` to remove the instruction.
+
+### Fixed
+
+- Resume can recover an interrupted session from its saved handoff, including
+  handoffs from older installs. ([#1406](https://github.com/nyldn/claude-octopus/pull/1406))
+- Council retains the terminal error from a failed Codex seat even if the seat
+  printed progress first. ([#1407](https://github.com/nyldn/claude-octopus/pull/1407))
+- Tangle detects same-size edits during correction rounds and preserves partial
+  work when a failed round leaves changes behind. ([#1408](https://github.com/nyldn/claude-octopus/pull/1408))
+
+## [11.27.1] - 2026-11-23
+
+### Fixed
+
+- The local issue tracker initializes its ledger from the installed template
+  on Linux and macOS, including plugin paths with spaces. A repeat preserves
+  the existing ledger. ([#1402](https://github.com/nyldn/claude-octopus/pull/1402))
+- Resolving a local issue requires an exact ID in the Open Issues table, so
+  resolved issues and IDs found only in notes cannot start a new resolution.
+  ([#1400](https://github.com/nyldn/claude-octopus/pull/1400))
+- Deck stakeholder review uses the installed advisor selector and the
+  confirmed deck question for its static readiness check.
+  ([#1403](https://github.com/nyldn/claude-octopus/pull/1403))
+- Documentation sync commits only the files it changed and preserves unrelated
+  work in the index and working tree.
+  ([#1404](https://github.com/nyldn/claude-octopus/pull/1404))
+
+These fixes address parts of
+[#1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.27.0] - 2026-11-23
+
+### Added
+
 - Council `summary.json` reports real token usage and cost for Claude and
   Codex seats: per seat, per phase and for the round. Each dispatch is also
   appended to `usage.jsonl` in the run directory. Set
   `OCTOPUS_COUNCIL_SEAT_USAGE=0` to keep plain text seat output.
-- Council Claude seats start without user plugins, hooks and MCP servers so
-  their prompt prefix is cached across seats. Measured on two identical calls,
-  the second one cost about a tenth as much. User settings that route Claude
-  authentication stay loaded, and `OCTOPUS_COUNCIL_CLAUDE_USER_SETTINGS=1`
-  keeps them for every seat.
 
 ### Fixed
 
-- A council whose chair answer is rejected dispatches one fallback chair attempt
-  instead of up to five, each re-sending the full prompt and evidence. A live
-  quick council spent $0.77 of $1.23 on five rejected attempts that never
-  appeared in `seats[]`. Set `OCTOPUS_COUNCIL_CHAIR_FALLBACK_MAX` to change the
-  limit; `summary.json` reports `quorum.chair_fallback_attempts`.
+- When the Council chair's answer is rejected, Council dispatches at most one
+  fallback by default. Set `OCTOPUS_COUNCIL_CHAIR_FALLBACK_MAX` to choose a limit
+  from zero to five. The run summary reports how many attempts were dispatched.
+
+- Staged review checks the staged versions of source files for placeholders
+  and short files, even when unstaged edits differ.
+
+- The Embrace debate gate reports why each provider seat failed, including
+  quota retry guidance when available.
+- Tangle keeps its out-of-scope path list out of the environment and caps the
+  scope-contract finding at 20 paths. It writes the validation report even for
+  oversized lists and reports failed worktree snapshots explicitly.
+- Tangle routes coding and reasoning subtasks to providers allowed by
+  `OCTO_ALLOWED_PROVIDERS`. If a required subtask type has no permitted provider,
+  Tangle reports which type needs a provider before launching any subtask.
+- Design history and workflow context match the original branch name, so
+  branches with identical filename slugs keep separate revision chains.
+- Tangle collects and reports large lists of out-of-scope paths without the
+  slowdown caused by repeatedly copying the growing list.
+- In blinded Debate, the moderator saves independent analyses before reading
+  advisor responses and scores responses from the current round.
+
+Included pull requests:
+[#1390](https://github.com/nyldn/claude-octopus/pull/1390),
+[#1397](https://github.com/nyldn/claude-octopus/pull/1397),
+[#1385](https://github.com/nyldn/claude-octopus/pull/1385),
+[#1383](https://github.com/nyldn/claude-octopus/pull/1383),
+[#1398](https://github.com/nyldn/claude-octopus/pull/1398),
+[#1378](https://github.com/nyldn/claude-octopus/pull/1378),
+[#1387](https://github.com/nyldn/claude-octopus/pull/1387),
+[#1399](https://github.com/nyldn/claude-octopus/pull/1399),
+[#1384](https://github.com/nyldn/claude-octopus/pull/1384).
+Several fixes address parts of the [runtime safety work tracked in #1304](https://github.com/nyldn/claude-octopus/issues/1304).
+
+## [11.26.1] - 2026-11-23
+
+### Fixed
+
+- Project initialization refuses a pre-existing `.octo` symbolic link before
+  previewing or writing templates, preserving the linked destination.
+- Branch completion consistently maps option 1 to creating a pull request and
+  option 2 to merging locally across its menu, instructions, and quick reference.
+- Failed provider configuration saves preserve the last working settings.
+- Codex plugin listings include the existing logo artwork, complete skill
+  descriptions, and explicit starter prompts. First-use guidance explains
+  provider setup, readiness limits, and account costs.
 - Rollback preserves lessons in a private temporary backup, carries its exact
   path across shell calls, and retains recovery data when restoration fails.
+- Refine gives judges access to staged review inputs and stops when their
+  read boundary cannot be enforced.
+- Feature planning creates a missing directory for an explicit spec path and
+  saves that feature's identity when preparing the spec.
+- The Tangle quality gate counts subtasks that report incomplete or blocked
+  work as blocked, even when the provider exits successfully.
+- Debate scores responses with no citations, code blocks, or advisor mentions
+  without Bash arithmetic errors.
+
+This release includes changes from [#1374](https://github.com/nyldn/claude-octopus/pull/1374),
+[#1364](https://github.com/nyldn/claude-octopus/pull/1364),
+[#1351](https://github.com/nyldn/claude-octopus/pull/1351),
+[#1379](https://github.com/nyldn/claude-octopus/pull/1379),
+[#1381](https://github.com/nyldn/claude-octopus/pull/1381),
+[#1393](https://github.com/nyldn/claude-octopus/pull/1393),
+[#1394](https://github.com/nyldn/claude-octopus/pull/1394),
+[#1377](https://github.com/nyldn/claude-octopus/pull/1377), and
+[#1395](https://github.com/nyldn/claude-octopus/pull/1395).
+This release includes the fixes for [#1372](https://github.com/nyldn/claude-octopus/issues/1372)
+and [#1392](https://github.com/nyldn/claude-octopus/issues/1392).
+The wider runtime work is tracked in [#1304](https://github.com/nyldn/claude-octopus/issues/1304).
 
 ## [11.26.0] - 2026-11-18
 
@@ -159,6 +664,7 @@ Merged changes: [#1349](https://github.com/nyldn/claude-octopus/pull/1349),
 [#1357](https://github.com/nyldn/claude-octopus/pull/1357).
 These address parts of [#1304](https://github.com/nyldn/claude-octopus/issues/1304);
 its broader runtime and installed-host acceptance work remains open.
+
 
 ## [11.24.2] - 2026-11-16
 

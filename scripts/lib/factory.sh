@@ -336,11 +336,15 @@ factory_run() {
         log WARN "Spec maturity is Draft ($maturity_sections/6 sections) — results may be limited"
     fi
 
-    # Create run directory
-    local run_id
-    run_id="factory-$(date +%Y%m%d-%H%M%S)"
-    local run_dir=".octo/factory/$run_id"
-    mkdir -p "$run_dir"
+    # Allocate an exclusive directory so runs started together keep separate evidence.
+    local run_id run_dir timestamp
+    if ! timestamp=$(date +%Y%m%d-%H%M%S) ||
+       ! mkdir -p .octo/factory ||
+       ! run_dir=$(mktemp -d ".octo/factory/factory-$timestamp.XXXXXXXX"); then
+        log ERROR "Could not create Factory run directory under .octo/factory"
+        return 1
+    fi
+    run_id="${run_dir##*/}"
 
     echo ""
     echo -e "${MAGENTA}${_BOX_TOP}${NC}"
@@ -529,12 +533,13 @@ Focus on fixing the failing scenarios. Do NOT restart from scratch — improve t
     # ── Phase 7: Generate report ─────────────────────────────────────────
     echo ""
     echo -e "${YELLOW}[7/7]${NC} Generating factory report..."
-    generate_factory_report "$run_dir" "$satisfaction_target"
+    # Provider dispatch is complete even if report publication fails.
+    unset OCTOPUS_FACTORY_MODE OCTOPUS_SKIP_PHASE_COST_PROMPT
+    generate_factory_report "$run_dir" "$satisfaction_target" || {
+        log ERROR "Failed to publish the Factory report and completion state in $run_dir"
+        return 1
+    }
     echo -e "${GREEN}  ✓${NC} Report: $run_dir/factory-report.md"
-
-    # Clean up exported flags
-    unset OCTOPUS_FACTORY_MODE
-    unset OCTOPUS_SKIP_PHASE_COST_PROMPT
 
     # ── Final summary ────────────────────────────────────────────────────
     echo ""

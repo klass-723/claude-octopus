@@ -39,6 +39,10 @@ failed-seat diagnostics remain in the run directory after cancellation.
 prints its `summary.json` path. Exit 0 means the artifacts are ready; read the
 summary to distinguish success, partial results and failure.
 
+If you ask the Council verdict starter to interpret a result, pass that run's
+`summary.json` path. It reads the selected run and its seat files even if
+another run finished later.
+
 For repeated rounds, use `--pool DIR --supersede-key KEY` to follow the latest
 matching round across session pools. Different runs created in the same UTC
 second across session pools are ambiguous: the wait times out with exit 2, and
@@ -274,9 +278,9 @@ Counts appear in each seat's `grounding` object in `summary.json`. Set
 Seat prompts tell seats to read only the files and diffs named in the task or
 supplied by the council, plus a file they cite when they open it to check a
 specific finding. They are told not to list, search or explore the rest of the
-repository. The instruction is fixed text ahead of the task-specific blocks, so
-it stays in the cached prompt prefix. Set `OCTOPUS_COUNCIL_BOUNDED_READING=0`
-to drop it.
+repository. The instruction follows the task and role fields and precedes the
+research, attached files, and peer responses. Set
+`OCTOPUS_COUNCIL_BOUNDED_READING=0` to remove it.
 
 ## Token usage and cost
 
@@ -295,7 +299,8 @@ dispatch to `usage.jsonl` in the run directory.
 - `usage.dispatches`: each recorded dispatch.
 - `seats[].usage`: the totals for that seat's persona across all phases.
 
-Token fields do not overlap: `input_tokens` excludes cache reads and writes.
+`input_tokens` excludes cache reads and writes. For Codex, `reasoning_tokens`
+is included in `output_tokens`.
 Claude reports its own `total_cost_usd`. Codex cost is estimated from list
 prices, with cached input at a tenth of the input price
 (`OCTOPUS_CODEX_CACHED_INPUT_RATIO`). Antigravity seats do not report usage, so
@@ -304,29 +309,28 @@ seats with plain text output.
 
 ## Claude seat prompt caching
 
-Council Claude seats start with `--setting-sources project,local` and
-`--strict-mcp-config`, so they load no user plugins, hooks or MCP servers.
-Those make Claude Code's system prompt differ from call to call, and every seat
-then re-writes 10-30k tokens of prompt cache. With project and local settings
-only, a later seat in the same workspace reads that prefix from cache. Values in
-the `env` block of user settings still reach seats through the inherited
-environment.
+Set `OCTOPUS_COUNCIL_CLAUDE_USER_SETTINGS=0` to opt eligible native Claude seats
+into prompt cache isolation. If the user settings file is absent or contains
+only plugin and marketplace settings, Council adds
+`--setting-sources project,local` and `--strict-mcp-config`. This can exclude
+user plugins, their hooks, and configured MCP servers. Leave the setting unset
+if your seats rely on those integrations. Explicit settings-source and MCP
+arguments take precedence.
 
-User settings stay loaded when they route Claude authentication: an
-`apiKeyHelper`, AWS credential hooks, or an `env` block that sets a base URL,
-API key, auth token, `CLAUDE_CODE_USE_*` provider or AWS or Vertex variables.
-Set `OCTOPUS_COUNCIL_CLAUDE_USER_SETTINGS=1` to keep user settings for every
-Claude seat.
+Council keeps user settings when the file contains environment variables,
+credential helpers, permission rules, hooks, or any other settings it cannot
+safely exclude. Claude seats launched under a Codex host still follow that
+host's project/local settings policy.
 
 ## Chair fallback
 
-When the chair's answer is not accepted, the council tries a synthesis-capable
-persona as the chair instead. It first reuses an accepted advice response from
-such a persona. Otherwise it dispatches a new attempt with the same prompt and
-evidence. At most one attempt is dispatched per run, because a chair rejected as
-blind is usually followed by attempts rejected the same way. Set
-`OCTOPUS_COUNCIL_CHAIR_FALLBACK_MAX` to change the limit (0 disables new
-attempts, 5 tries every persona). `summary.json` reports the count as
+When the chair's answer is rejected, the council tries synthesis-capable
+personas in order. For each persona, it checks for an accepted advice response
+before dispatching that persona with the same prompt and evidence. A successful
+dispatch can finish the search before a later response would be reused. The
+default limit is one new dispatch per run. Set
+`OCTOPUS_COUNCIL_CHAIR_FALLBACK_MAX` to change the limit. A value of 0 disables
+new dispatches, and 5 permits up to five. `summary.json` reports the count as
 `quorum.chair_fallback_attempts`.
 
 ## Failed provider diagnostics

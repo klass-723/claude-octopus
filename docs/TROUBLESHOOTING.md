@@ -45,6 +45,14 @@ persistent quota mark. Preflight labels these failures `not cached`. An unknown
 failure also prevents caching a successful overall check, so the next run tests
 the provider again. Timeouts retain the existing slow-provider pass-cache policy.
 
+When a provider reports a reset that Octopus can parse, it makes that provider
+eligible again one minute after the reset. Without a usable reset hint, the
+mark uses the configured quota cooldown, which defaults to one hour.
+
+**Develop rejects a fallback plan**. The fallback warning identifies the
+rejected rule or subtask when available. Debug mode saves a size-limited copy
+of the rejected output in a private directory under the run results.
+
 **Sandbox denied a provider check**: `Operation not permitted` and recognized
 sandbox denials identify a restriction on the check. Run preflight outside that
 sandbox before treating the provider as unavailable. Smoke-test failures inside
@@ -73,7 +81,11 @@ budget.
 
 **Config changes not taking effect** — settings are re-read when the ConfigChange hook fires; if in doubt, check for the reload log line ("ConfigChange detected") or restart the session.
 
-**Fable dispatch refused or empty** — possible for security-audit phrasing on `claude-fable-5-1` or preserved `claude-fable-5` pins; the plugin reroutes security passes and retries refused claude-sdk dispatches once on Opus 5 by default. Set `OCTOPUS_FABLE5_FALLBACK_MODEL` to replace that fallback target. Details: `skills/blocks/fable5-prompting.md`. Disable the guards with `OCTOPUS_FABLE5_MODE=off`.
+**Fable dispatch refused or empty** — possible for security-audit phrasing on `claude-fable-5-1` or preserved `claude-fable-5` pins; the plugin reroutes security passes and retries refused claude-sdk dispatches once on Opus 5 by default. Set `OCTOPUS_FABLE5_FALLBACK_MODEL` to choose the fallback. Set
+`OCTOPUS_FABLE5_NO_RETRY=1` to report a refusal without another SDK dispatch.
+The banner shows the retry setting and effective effort ceiling. See
+`skills/blocks/fable5-prompting.md` for details. To disable all Fable guards,
+set `OCTOPUS_FABLE5_MODE=off`.
 
 **Empty results from a dispatch that "succeeded"** — check `~/.claude-octopus/results/` for the raw artifact and `~/.claude-octopus/logs/` for the dispatch log. `--verbose` on the next run shows the constructed command.
 
@@ -89,6 +101,32 @@ answer keep stderr inline. If the private writer rejects the path or the
 transcript exceeds its 1 MiB limit, full stderr also stays inline. Expiring a
 per-agent result removes its transcript; retained synthesis reports and recent
 results keep theirs.
+
+## Workflow state recovery
+
+If workflow initialization finds a corrupt JSON state document, it saves
+the original beside `state.json` as `state.json.corrupt.<timestamp>` before
+creating fresh state. Recoveries in the same second use numbered suffixes so
+earlier copies remain available for inspection.
+
+Octopus expects one UTF-8 JSON object in `state.json`. Workflow updates stop
+when validation fails and preserve the saved file and its backup. State
+queries also report an error if the file is corrupt or the path points to
+a directory or broken link. Markdown export preserves the previous `STATE.md`
+when JSON validation fails. If Octopus cannot complete validation during
+initialization, it leaves the file in place. In that case, check that the
+state file is readable and that Python 3 and `jq` are available before retrying.
+
+If copying the current state fails during a save, Octopus leaves the saved
+state and the last good `state.json.backup` in place. Check the state
+directory and backup permissions before retrying. For a blocker status update,
+use the exact saved blocker description. Execution-time updates take a finite
+number of minutes and reject an out-of-range total.
+
+If a session warns that it could not refresh `STATE.md`, check whether
+the report and saved state are usable. You can regenerate Markdown from the
+saved JSON after correcting the error. Refreshing an existing report preserves
+its ownership and access controls.
 
 ## Learned file hints and provider history
 

@@ -489,6 +489,7 @@ save_session_checkpoint() {
     local phase="$1"
     local status="$2"
     local output_file="$3"
+    local results_root="${4:-}"
 
     if [[ ! -f "$SESSION_FILE" ]] || ! command -v jq &> /dev/null; then
         return 0
@@ -502,8 +503,11 @@ save_session_checkpoint() {
     if ! jq --arg phase "$phase" \
        --arg status "$status" \
        --arg output "$output_file" \
+       --arg results_root "$results_root" \
        --arg time "$timestamp" \
-       '.phases[$phase] = {status: $status, output: $output, timestamp: $time} | .last_checkpoint = $time | .current_phase = $phase' \
+       '.phases[$phase] = ({status: $status, output: $output, timestamp: $time}
+          + (if $results_root == "" then {} else {results_root: $results_root} end))
+        | .last_checkpoint = $time | .current_phase = $phase' \
        "$SESSION_FILE" > "$session_tmp" || ! mv "$session_tmp" "$SESSION_FILE"; then
         rm -f "$session_tmp"
         return 1
@@ -512,7 +516,7 @@ save_session_checkpoint() {
     # v8.14.0: Sync to persistent state
     set_current_workflow "$(jq -r '.workflow // ""' "$SESSION_FILE" 2>/dev/null)" "$phase" 2>/dev/null || true
     update_metrics "phases_completed" "1" 2>/dev/null || true
-    write_state_md 2>/dev/null || true
+    write_state_md 2>/dev/null || log WARN "Could not refresh the workflow state report (STATE.md)." || true
 
     # Route through memory contract so any enabled backend picks it up (#220).
     if [[ "$(memory_available 2>/dev/null)" == "true" ]]; then
@@ -581,6 +585,14 @@ get_phase_output() {
         # "debate-${gate_slug}"` was unreadable. Splicing a phase name into a jq
         # program is also an injection vector; the writer already used --arg.
         jq -r --arg phase "$phase" '.phases[$phase].output // ""' "$SESSION_FILE"
+    fi
+}
+
+# Read an artifact and its provenance from the same checkpoint.
+get_phase_checkpoint() {
+    local phase="$1"
+    if [[ -f "$SESSION_FILE" ]] && command -v jq &> /dev/null; then
+        jq -c --arg phase "$phase" '.phases[$phase] // {}' "$SESSION_FILE"
     fi
 }
 
@@ -664,7 +676,7 @@ complete_session() {
 
     # v8.14.0: Mark persistent state as completed
     set_current_workflow "completed" "done" 2>/dev/null || true
-    write_state_md 2>/dev/null || true
+    write_state_md 2>/dev/null || log WARN "Could not refresh the workflow state report (STATE.md)." || true
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════

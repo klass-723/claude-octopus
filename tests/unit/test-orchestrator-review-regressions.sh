@@ -148,6 +148,20 @@ if [[ "$recovery_rc" == 0 && "$recovery_output" == *'synthesized=12345'* ]]; the
 else
     test_fail "recovery failed ($recovery_rc): $recovery_output"
 fi
+test_case "recovery reports an existing synthesis without synthesizing again"
+saved_synthesis="$RESULTS_DIR/probe-synthesis-12345.md"
+printf '# Saved synthesis\n%0600d\n' 0 > "$saved_synthesis"
+saved_checksum=$(cksum < "$saved_synthesis")
+if recovery_output="$(run_recovery 2>&1)" &&
+   [[ "$recovery_output" == *'Synthesis already exists'* &&
+      "$recovery_output" == *"$saved_synthesis"* &&
+      "$recovery_output" != *'synthesized=12345'* &&
+      "$(cksum < "$saved_synthesis")" == "$saved_checksum" ]]; then
+    test_pass
+else
+    test_fail "the recovery result did not clearly identify the existing synthesis"
+fi
+
 test_case "empty recovery emits actionable guidance"
 rm "$RESULTS_DIR/codex-probe-12345-0.md"
 recovery_rc=0
@@ -159,13 +173,12 @@ else
 fi
 
 test_case "worker ownership check consumes a complete job listing under pipefail"
-ownership_check="$(sed -n '/if jobs -pr |/s/^[[:space:]]*if \(.*\); then$/\1/p' "$PROJECT_ROOT/scripts/lib/spawn.sh")"
 if (
     set -o pipefail
-    [[ -n "$ownership_check" ]] || exit 1
+    eval "$(sed -n '/^_octopus_spawn_job_is_running() {/,/^}/p' "$PROJECT_ROOT/scripts/lib/spawn.sh")"
     pid="$$"
     jobs() { awk -v target="$pid" 'BEGIN {print target; for (i=0;i<100000;i++) print 0}'; }
-    eval "$ownership_check"
+    _octopus_spawn_job_is_running "$pid"
 ); then test_pass; else test_fail "job listing closed early or ownership predicate disappeared"; fi
 
 # Exercise workflow ledger admission with inert signal helpers.

@@ -52,6 +52,18 @@ else
     test_fail "Post-Development must require fresh targeted tests and a checkpoint before update_state"
 fi
 
+for skill_root in .claude/skills skills codex-skills; do
+    test_case "$skill_root Visual Feedback routes new components to Develop"
+    feedback="$PROJECT_ROOT/$skill_root/skill-visual-feedback/SKILL.md"
+    continuation=$(sed -n 's/^→ Use \(flow-[a-z-]*\) to implement the component$/\1/p' "$feedback")
+    if [[ "$continuation" == flow-develop && -f "$PROJECT_ROOT/$skill_root/$continuation/SKILL.md" ]] &&
+        grep -Fxq "### With $continuation" "$feedback"; then
+        test_pass
+    else
+        test_fail "Visual Feedback points to a missing or incorrect development workflow: $continuation"
+    fi
+done
+
 discover_block=$(sed -n '/^## Post-Discovery: State Update/,/^## /p' "$DISCOVER")
 
 extract_bash_fence() {
@@ -61,6 +73,119 @@ extract_bash_fence() {
         inside { print }
     '
 }
+# Run the documented Status recipes from projects outside the installed plugin.
+status_legacy_project="$TEST_TMP_DIR/status legacy project"
+status_workflow_project="$TEST_TMP_DIR/status workflow project"
+status_empty_project="$TEST_TMP_DIR/status empty project"
+status_incomplete_project="$TEST_TMP_DIR/status incomplete project"
+status_home="$TEST_TMP_DIR/status home"
+status_plugin="$status_home/.claude-octopus/plugin"
+status_data="$TEST_TMP_DIR/status plugin data"
+mkdir -p "$status_legacy_project/.octo" "$status_workflow_project" \
+    "$status_empty_project" "$status_incomplete_project/.octo" "$status_plugin"
+ln -s "$PROJECT_ROOT/scripts" "$status_plugin/scripts"
+ln -s "$PROJECT_ROOT/bin" "$status_plugin/bin"
+cat > "$status_legacy_project/.octo/STATE.md" <<'EOF'
+**Schema:** 1.0
+**Last Updated:** 2026-11-24T00:00:00Z
+**Current Phase:** 2
+**Current Position:** define-fixture
+**Status:** in_progress
+EOF
+printf '%s\n' '# Fixture roadmap' > "$status_legacy_project/.octo/ROADMAP.md"
+
+# An explicit project root in the caller must not select a different checkout.
+# Seed valid workflow state even in the legacy checkout to verify precedence.
+status_workflow_file=""
+for status_project in "$status_legacy_project" "$status_workflow_project"; do
+    status_workflow_file=$(
+        cd "$status_project"
+        export CLAUDE_PLUGIN_DATA="$status_data"
+        unset OCTOPUS_WORKFLOW_STATE_DIR OCTOPUS_STATE_PROJECT_ROOT
+        "$status_plugin/scripts/state-manager.sh" init_state >/dev/null
+        "$status_plugin/scripts/state-manager.sh" set_current_workflow flow-develop develop >/dev/null
+        "$status_plugin/bin/octopus" state-path
+    )
+done
+
+run_status_recipe() (
+    cd "$1" || exit 1
+    shift
+    unset OCTOPUS_WORKFLOW_STATE_DIR
+    HOME="$status_test_home" CLAUDE_PLUGIN_ROOT="$status_claude" CODEX_PLUGIN_ROOT="$status_codex" \
+        CLAUDE_PLUGIN_DATA="$status_data" OCTOPUS_STATE_PROJECT_ROOT="$status_empty_project" \
+        bash -euc "$1"
+)
+
+for status_skill in .claude/skills/skill-status skills/skill-status codex-skills/skill-status; do
+    status_file="$PROJECT_ROOT/$status_skill/SKILL.md"
+    status_recipe=$(sed -n '/^### Phase 1:/,/^### Phase 2:/p' "$status_file" | extract_bash_fence)
+    status_roadmap=$(sed -n '/^### Phase 2:/,/^### Phase 3:/p' "$status_file" | extract_bash_fence)
+    for status_source in claude codex default; do
+        status_claude="" status_codex="" status_test_home="$TEST_TMP_DIR"
+        case "$status_source" in
+            claude) status_claude="$status_plugin" ;;
+            codex) status_codex="$status_plugin" ;;
+            default) status_test_home="$status_home" ;;
+        esac
+
+        test_case "$status_skill prefers existing project state ($status_source)"
+        if status_output=$(run_status_recipe "$status_legacy_project" "$status_recipe" 2>&1) &&
+            grep -Fxq 'current_position=define-fixture' <<< "$status_output" &&
+            grep -Fxq 'status=in_progress' <<< "$status_output"; then
+            test_pass
+        else
+            test_fail "Installed status helper did not read project state: $status_output"
+        fi
+
+        test_case "$status_skill reads checkout workflow state without .octo ($status_source)"
+        if status_output=$(run_status_recipe "$status_workflow_project" "$status_recipe" 2>&1) &&
+            grep -Fxq 'Current Workflow: flow-develop' <<< "$status_output" &&
+            grep -Fxq 'Current Phase: develop' <<< "$status_output" &&
+            [[ ! -e "$status_workflow_project/.octo" ]]; then
+            test_pass
+        else
+            test_fail "Installed status helper did not read workflow state: $status_output"
+        fi
+    done
+
+    test_case "$status_skill distinguishes missing and incomplete project state"
+    if ! status_output=$(run_status_recipe "$status_empty_project" "$status_recipe" 2>&1) &&
+        [[ "$status_output" == 'No project initialized.' ]] &&
+        ! status_output=$(run_status_recipe "$status_incomplete_project" "$status_recipe" 2>&1) &&
+        [[ "$status_output" == 'Project state is missing from .octo/STATE.md.' ]]; then
+        test_pass
+    else
+        test_fail "Unexpected status for missing or incomplete state: $status_output"
+    fi
+
+    test_case "$status_skill reads a roadmap only when available"
+    if [[ -n "$status_roadmap" ]] &&
+        status_output=$(run_status_recipe "$status_workflow_project" "$status_roadmap" 2>&1) &&
+        [[ -z "$status_output" ]] &&
+        status_output=$(run_status_recipe "$status_legacy_project" "$status_roadmap" 2>&1) &&
+        [[ "$status_output" == '# Fixture roadmap' ]]; then
+        test_pass
+    else
+        test_fail "Unexpected roadmap result: $status_output"
+    fi
+done
+
+printf '%s\n' '{broken json' > "$status_workflow_file"
+for status_skill in .claude/skills/skill-status skills/skill-status codex-skills/skill-status; do
+    status_file="$PROJECT_ROOT/$status_skill/SKILL.md"
+    status_recipe=$(sed -n '/^### Phase 1:/,/^### Phase 2:/p' "$status_file" | extract_bash_fence)
+    test_case "$status_skill fails on corrupt workflow state without classifying it as missing"
+    if ! status_output=$(run_status_recipe "$status_workflow_project" "$status_recipe" 2>&1) &&
+        [[ "$status_output" != *'No project initialized.'* ]] &&
+        [[ "$status_output" != *'Current Workflow:'* ]] &&
+        [[ $(cat "$status_workflow_file") == '{broken json' ]]; then
+        test_pass
+    else
+        test_fail "Unexpected result for corrupt workflow state: $status_output"
+    fi
+done
+
 test_case "Discovery delegates terminal writes to the recoverable run transaction"
 discover_post_code=$(extract_bash_fence <<< "$discover_block")
 if grep -Fq 'discovery-handoff.py" publish' <<< "$discover_post_code" &&
@@ -213,18 +338,22 @@ else
     test_fail "UI/UX dial or preflight branches are incomplete"
 fi
 
-test_case "UI/UX examples and critique obey the design-taste contract"
+test_case "UI/UX comparison only offers completed variants and critique covers the design-taste dimensions"
 variant_contract_ok=true
-for ui_skill in "${UI_UX_DESIGNS[@]}"; do
-    comparison=$(sed -n '/comparison board using those actual values:/,/^\*\*Then ask the user/p' "$ui_skill")
+for ui_skill in "${UI_UX_DESIGNS[@]}" "$PROJECT_ROOT/codex-skills/octopus-ui-ux-design/SKILL.md"; do
+    variants=$(sed -n '/^### STEP 4b:/,/^### STEP 5:/p' "$ui_skill")
+    comparison=$(sed -n '/^For the comparison board,/,/^Offer one choice/p' <<< "$variants")
     critique=$(sed -n '/^Critique dimensions:/,/^For each issue found/p' "$ui_skill")
-    if grep -qE 'Alpine Signal|Bold Industrial|Cobalt Editorial|#EDF6F3|Azeret Mono' <<< "$comparison" ||
-       ! grep -q 'VARIANT_A_PROVIDER' <<< "$comparison" ||
-       ! grep -q 'VARIANT_B_PROVIDER' <<< "$comparison" ||
-       ! grep -q 'VARIANT_C_PROVIDER' <<< "$comparison" ||
-       ! grep -q 'VARIANT_A_RESULT' <<< "$comparison" ||
-       ! grep -q 'VARIANT_B_RESULT' <<< "$comparison" ||
-       ! grep -q 'VARIANT_C_RESULT' <<< "$comparison" ||
+    if grep -Eq '3 Variants|VARIANT_[ABC]_|label: "Variant [ABC]"' <<< "$variants" ||
+       grep -Eq 'Alpine Signal|Bold Industrial|Cobalt Editorial|#EDF6F3|Azeret Mono' <<< "$comparison" ||
+       ! grep -Fq '${VARIANT_COUNT} Variants' <<< "$comparison" ||
+       ! grep -Fq 'Variant ${VARIANT_NUMBER} (${VARIANT_PROVIDER})' <<< "$comparison" ||
+       ! grep -Fxq '${VARIANT_RESULT}' <<< "$comparison" ||
+       ! grep -Fq 'Omit failed, timed-out, or still-incomplete results.' <<< "$variants" ||
+       ! grep -Eq '^\| 0 \|.*Step 5 in standard single-direction mode' <<< "$variants" ||
+       ! grep -Eq '^\| 1 \|.*without opening a comparison menu' <<< "$variants" ||
+       ! grep -Eq '^\| 2 or more \|.*choose from the usable variants' <<< "$variants" ||
+       ! grep -Fq 'Offer one choice per displayed variant' <<< "$variants" ||
        ! grep -q '^```text$' <<< "$comparison" ||
        ! grep -q 'all five dimensions' "$ui_skill" ||
        [[ "$(grep -cE '^[1-5]\. (ACCESSIBILITY|PRACTICALITY|FIT|GAPS|SLOP)' <<< "$critique")" -ne 5 ]]; then
@@ -235,8 +364,56 @@ done
 if [[ "$variant_contract_ok" == true ]]; then
     test_pass
 else
-    test_fail "UI/UX example or five-dimension critique contradicts its hard constraints"
+    test_fail "UI/UX comparison or five-dimension critique is incomplete in ${ui_skill#"$PROJECT_ROOT/"}"
 fi
+
+critique_fixture="$TEST_TMP_DIR/design critique"
+mkdir -p "$critique_fixture"/{bin,config,plugin/scripts,tmp}
+ln -s "$PROJECT_ROOT/scripts/lib" "$critique_fixture/plugin/scripts/lib"
+for provider in codex agy; do
+    printf '#!/bin/sh\nexit 0\n' > "$critique_fixture/bin/$provider"
+    chmod +x "$critique_fixture/bin/$provider"
+done
+cat > "$critique_fixture/plugin/scripts/orchestrate.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == spawn && "$2" == --response-file && "$5" == $'Design\nbrief' ]]
+[[ "$OCTOPUS_SPAWN_ROLE" == advisor && "$OCTOPUS_CODEX_SANDBOX" == read-only ]]
+printf '%s\n' "$4" >> "$CRITIQUE_CALLS"
+printf 'response from %s\n' "$4" > "$3"
+printf 'launcher log\n'
+[[ "$4" != "$CRITIQUE_FAIL_PROVIDER" ]]
+EOF
+chmod +x "$critique_fixture/plugin/scripts/orchestrate.sh"
+printf '%s\n' codex > "$critique_fixture/config/provider-allowlist"
+printf '%s\n' agy > "$critique_fixture/config/provider-allowlist.fixture"
+
+for ui_skill in "${UI_UX_DESIGNS[@]}" "$PROJECT_ROOT/codex-skills/octopus-ui-ux-design/SKILL.md"; do
+    critique_recipe=$(sed -n '/^### STEP 5b:/,/^### /p' "$ui_skill" | extract_bash_fence)
+    for allowed in '' claude 'codex agy'; do
+        expected_calls=agy
+        expected_result=$'\n### agy critique\n\nresponse from agy'
+        case "$allowed" in
+            claude) expected_calls="" expected_result="" ;;
+            'codex agy') expected_calls=$'agy\ncodex' ;;
+        esac
+        calls="$critique_fixture/calls"
+        : > "$calls"
+        test_case "${ui_skill#"$PROJECT_ROOT/"} honors critique allowlist ${allowed:-from session}"
+        if result=$(PATH="$critique_fixture/bin:$PATH" TMPDIR="$critique_fixture/tmp" \
+            CLAUDE_PLUGIN_ROOT="" CODEX_PLUGIN_ROOT="$critique_fixture/plugin" \
+            OCTOPUS_CONFIG_DIR="$critique_fixture/config" CLAUDE_CODE_SESSION_ID=fixture \
+            OCTO_ALLOWED_PROVIDERS="$allowed" CRITIQUE_CALLS="$calls" \
+            CRITIQUE_PROMPT=$'Design\nbrief' CRITIQUE_FAIL_PROVIDER=codex \
+            bash -euc "$critique_recipe" 2>"$critique_fixture/stderr") &&
+           [[ "$(sort "$calls")" == "$expected_calls" && "$result" == "$expected_result" ]] &&
+           [[ -z "$(find "$critique_fixture/tmp" -name 'octo-design-critique.*' -print)" ]]; then
+            test_pass
+        else
+            test_fail "Unexpected critique dispatch: calls=$(sort "$calls"), output=$result, stderr=$(cat "$critique_fixture/stderr")"
+        fi
+    done
+done
 
 test_case "UI/UX persistence atomically writes unique branch-scoped lineage"
 persistence_contract_ok=true
@@ -374,6 +551,54 @@ if [[ "$iron_law_count" -eq 1 ]]; then
 else
     test_fail "found $iron_law_count copies"
 fi
+
+synthesis_home="$TEST_TMP_DIR/verification-home"
+synthesis_results="$synthesis_home/.claude-octopus/results"
+mkdir -p "$synthesis_results"
+printf '# Earlier synthesis\nEarlier findings.\n' > "$synthesis_results/probe-synthesis-older.md"
+empty_synthesis="$synthesis_results/probe-synthesis-empty.md"
+headings_synthesis="$synthesis_results/probe-synthesis-headings.md"
+valid_synthesis="$synthesis_results/probe-synthesis-current [2].md"
+: > "$empty_synthesis"
+printf '# Current synthesis\n\n## Findings\n' > "$headings_synthesis"
+printf '# Current synthesis\n\nVerified finding without a trailing newline' > "$valid_synthesis"
+
+verification_entries=(
+    .claude/skills/skill-verification-gate
+    skills/skill-verification-gate
+    skills/skill-verify
+    codex-skills/skill-verification-gate
+    codex-skills/skill-verify
+)
+for entry in "${verification_entries[@]}"; do
+    synthesis_section=$(sed -n '/^## Multi-Provider Context$/,/^## When to Apply$/p' "$PROJECT_ROOT/$entry/SKILL.md")
+    test_case "$entry requires new synthesis for fresh completion and labels reuse"
+    if grep -Fq 'this invocation wrote a new synthesis' <<< "$synthesis_section" &&
+       grep -Fq 'Treat `Synthesis already exists`, a completed resume, and a cache hit as reuse.' <<< "$synthesis_section" &&
+       grep -Fq 'report the result as reused evidence' <<< "$synthesis_section"; then
+        test_pass
+    else
+        test_fail "the skill must distinguish a newly written synthesis from an existing result"
+    fi
+    synthesis_check=$(extract_bash_fence <<< "$synthesis_section")
+    for rejected_path in "" "$synthesis_results/probe-synthesis-missing.md" "$empty_synthesis" "$headings_synthesis"; do
+        rejected_name="${rejected_path##*/}"
+        test_case "$entry synthesis gate rejects ${rejected_name:-an unspecified path}"
+        if [[ -z "$synthesis_check" ]] ||
+           HOME="$synthesis_home" SYNTHESIS_FILE="$rejected_path" bash -euo pipefail -c "$synthesis_check" >/dev/null 2>&1; then
+            test_fail "the synthesis check was missing or accepted an invalid current path"
+        else
+            test_pass
+        fi
+    done
+    test_case "$entry synthesis gate accepts the specified result with findings"
+    if [[ -n "$synthesis_check" ]] &&
+       HOME="$synthesis_home" SYNTHESIS_FILE="$valid_synthesis" bash -euo pipefail -c "$synthesis_check" >/dev/null 2>&1; then
+        test_pass
+    else
+        test_fail "the synthesis check rejected the specified valid path"
+    fi
+done
 
 test_case "Enforcement pattern examples use language-tagged fences"
 if awk '

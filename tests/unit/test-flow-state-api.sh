@@ -277,4 +277,711 @@ finally:
 PY
 then test_pass; else test_fail "public-PID cancellation failed to preserve the roadmap"; fi
 
+
+test_case "Markdown state export preserves the previous report when saved JSON is invalid"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-state"
+    mkdir -p "$OCTOPUS_WORKFLOW_STATE_DIR"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    report="$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+    "$manager" write_state_md && [[ ! -e "$report" ]] || exit 1
+
+    "$manager" init_state >/dev/null &&
+    "$manager" set_current_workflow develop 3 >/dev/null &&
+    "$manager" write_state_md &&
+    grep -Fxq -- '- **Workflow:** develop' "$report" &&
+    grep -Fxq -- '- **Phase:** 3' "$report" || exit 1
+    cp "$report" "$TEST_TMP_DIR/state-report-before"
+
+    failures=0
+    for invalid in $'{"current_workflow":"first"}\n{"current_workflow":"second"}' \
+        '{"current_workflow":"new","legacy":NaN}' $'{"current_workflow":"\377"}' \
+        '{"current_workflow":"unterminated'; do
+        printf '%s\n' "$invalid" > "$saved"
+        cp "$saved" "$TEST_TMP_DIR/state-json-before"
+        if "$manager" write_state_md > "$TEST_TMP_DIR/state-export-stdout" 2> "$TEST_TMP_DIR/state-export-stderr" ||
+           [[ -s "$TEST_TMP_DIR/state-export-stdout" ]] ||
+           ! grep -Fq 'State file is corrupted' "$TEST_TMP_DIR/state-export-stderr" ||
+           ! cmp -s "$TEST_TMP_DIR/state-report-before" "$report" ||
+           ! cmp -s "$TEST_TMP_DIR/state-json-before" "$saved"; then
+            printf 'Markdown export did not preserve saved state and report for %q\n' "$invalid"
+            failures=$((failures + 1))
+        fi
+    done
+    [[ "$failures" -eq 0 ]]
+); then test_pass; else test_fail "invalid saved data reached the state report"; fi
+
+test_case "Markdown export preserves literal backslashes and subsequent phase context"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-context"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    report="$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+    context=$'Path: C:\\new\\team\\cache\nLiteral escapes: \\n \\t \\x41'
+    "$manager" init_state >/dev/null &&
+        "$manager" update_context discover "$context" >/dev/null &&
+        "$manager" update_context define 'Definition on the next phase' >/dev/null &&
+        "$manager" write_state_md &&
+        grep -Fxq 'Path: C:\new\team\cache' "$report" &&
+        grep -Fxq 'Literal escapes: \n \t \x41' "$report" &&
+        grep -Fxq '### DEFINE' "$report" &&
+        grep -Fxq 'Definition on the next phase' "$report"
+); then test_pass; else test_fail "Markdown export reinterpreted saved phase context"; fi
+
+test_case "Conditional Markdown export preserves the previous report when required fields cannot render"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-render-failure"
+    mkdir -p "$OCTOPUS_WORKFLOW_STATE_DIR"
+    printf '{"metrics":"invalid"}\n' > "$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    printf 'Previous report\n' > "$TEST_TMP_DIR/previous-render.md"
+    cp "$TEST_TMP_DIR/previous-render.md" "$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+
+    rc=0
+    bash -c '
+        source "$1"
+        if write_state_md; then exit 0; else exit $?; fi
+    ' test "$PROJECT_ROOT/scripts/state-manager.sh" > "$TEST_TMP_DIR/render.out" 2> "$TEST_TMP_DIR/render.err" || rc=$?
+
+    [[ "$rc" -ne 0 && ! -s "$TEST_TMP_DIR/render.out" ]] &&
+        grep -Fq 'phases_completed' "$TEST_TMP_DIR/render.err" &&
+        cmp -s "$TEST_TMP_DIR/previous-render.md" "$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+); then test_pass; else test_fail "a failed render replaced the previous report"; fi
+
+test_case "Markdown export retains the last report after a partial render"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-write-failure"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    report="$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+    "$manager" init_state >/dev/null || exit 1
+    printf 'Previous report\n' > "$report" || exit 1
+    chmod 640 "$report" || exit 1
+
+    if bash -c '
+        source "$1"
+        cat() { printf "Incomplete report\n"; return 1; }
+        if write_state_md; then exit 0; else exit $?; fi
+    ' test "$manager"; then
+        exit 1
+    fi
+    grep -Fxq 'Previous report' "$report" &&
+        [[ -z "$(find "$OCTOPUS_WORKFLOW_STATE_DIR" -name 'STATE.md.tmp.*' -print)" ]] &&
+        "$manager" write_state_md &&
+        grep -Fxq '# Project State' "$report" &&
+        python3 -I -c 'import os, sys; assert os.stat(sys.argv[1]).st_mode & 0o777 == 0o640' "$report"
+); then test_pass; else test_fail "Markdown export damaged the existing report or failed to retry"; fi
+
+if command -v setfacl >/dev/null 2>&1 && command -v getfacl >/dev/null 2>&1; then
+    test_case "Markdown refresh preserves access ACLs on an existing report"
+    if (
+        export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-report-acl"
+        manager="$PROJECT_ROOT/scripts/state-manager.sh"
+        report="$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+        "$manager" init_state >/dev/null || exit 1
+        printf 'Previous report\n' > "$report" || exit 1
+        setfacl -m "u:$(id -u):r--" "$report" || exit 1
+        getfacl -cn "$report" > "$TEST_TMP_DIR/report-acl-before" || exit 1
+
+        "$manager" write_state_md &&
+            grep -Fxq '# Project State' "$report" &&
+            getfacl -cn "$report" > "$TEST_TMP_DIR/report-acl-after" &&
+            cmp -s "$TEST_TMP_DIR/report-acl-before" "$TEST_TMP_DIR/report-acl-after"
+    ); then test_pass; else test_fail "Markdown export changed the report's access ACL"; fi
+
+    test_case "The first Markdown export honors the state directory's default ACL"
+    if (
+        export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-default-acl"
+        manager="$PROJECT_ROOT/scripts/state-manager.sh"
+        "$manager" init_state >/dev/null || exit 1
+        setfacl -d -m u::rwx,g::---,o::--- "$OCTOPUS_WORKFLOW_STATE_DIR" || exit 1
+        umask 022
+        printf 'Direct write\n' > "$OCTOPUS_WORKFLOW_STATE_DIR/direct.md" || exit 1
+
+        "$manager" write_state_md &&
+            getfacl -cn "$OCTOPUS_WORKFLOW_STATE_DIR/direct.md" > "$TEST_TMP_DIR/default-acl-direct" &&
+            getfacl -cn "$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md" > "$TEST_TMP_DIR/default-acl-report" &&
+            cmp -s "$TEST_TMP_DIR/default-acl-direct" "$TEST_TMP_DIR/default-acl-report"
+    ); then test_pass; else test_fail "the first report broadened the inherited access ACL"; fi
+fi
+
+test_case "Markdown refresh keeps the existing report inode and works with write-only access"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-existing-inode"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    report="$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+    "$manager" init_state >/dev/null || exit 1
+    printf '%4096s\n' 'Previous report' > "$report" || exit 1
+    chmod 200 "$report" || exit 1
+
+    python3 -I - "$manager" "$report" <<'PY'
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+manager, report = sys.argv[1], Path(sys.argv[2])
+before = report.stat()
+subprocess.run([manager, 'write_state_md'], check=True)
+after = report.stat()
+assert os.path.samestat(before, after), 'refresh replaced the report inode'
+assert stat.S_IMODE(after.st_mode) == 0o200, 'refresh changed the report mode'
+report.chmod(0o600)
+assert report.read_text().startswith('# Project State\n')
+assert after.st_size < before.st_size, 'refresh left a stale tail'
+PY
+); then test_pass; else test_fail "Markdown refresh replaced the existing report or changed its access"; fi
+
+test_case "Markdown export refuses a directory at the report destination"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-blocked-report"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    report="$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md"
+    "$manager" init_state >/dev/null && mkdir "$report" || exit 1
+    printf 'Keep this file\n' > "$report/keep" || exit 1
+
+    if "$manager" write_state_md > "$TEST_TMP_DIR/blocked-report.out" 2> "$TEST_TMP_DIR/blocked-report.err"; then
+        exit 1
+    fi
+    [[ ! -s "$TEST_TMP_DIR/blocked-report.out" ]] &&
+        grep -Fq 'State report destination is not a writable regular file' "$TEST_TMP_DIR/blocked-report.err" &&
+        grep -Fxq 'Keep this file' "$report/keep" &&
+        [[ -z "$(find "$OCTOPUS_WORKFLOW_STATE_DIR" -name 'STATE.md.tmp.*' -print)" ]]
+); then test_pass; else test_fail "Markdown export accepted or modified a blocked destination"; fi
+
+test_case "A failed sourced Markdown export reports the error under strict process substitution"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/markdown-process-substitution"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    "$manager" init_state >/dev/null &&
+        mkdir "$OCTOPUS_WORKFLOW_STATE_DIR/STATE.md" || exit 1
+
+    bash -u -c '
+        source "$1"
+        cat <(write_state_md 2>&1)
+    ' test "$manager" > "$TEST_TMP_DIR/markdown-substitution.out" 2>&1 || exit 1
+    grep -Fq 'State report destination is not a writable regular file' "$TEST_TMP_DIR/markdown-substitution.out" &&
+        ! grep -Fq 'unbound variable' "$TEST_TMP_DIR/markdown-substitution.out" &&
+        [[ -z "$(find "$OCTOPUS_WORKFLOW_STATE_DIR" -name 'STATE.md.tmp.*' -print)" ]]
+); then test_pass; else test_fail "strict Bash left temporary Markdown report files after an export failure"; fi
+
+test_case "JSON state initialization reports a blocked destination as a failure"
+blocked_state="$TEST_TMP_DIR/blocked-json-state"
+mkdir -p "$blocked_state/state.json"
+printf 'preserve me\n' > "$blocked_state/state.json/sentinel"
+rc=0
+OCTOPUS_WORKFLOW_STATE_DIR="$blocked_state" bash -c '
+    source "$1"
+    if init_state; then exit 0; else exit $?; fi
+' test "$PROJECT_ROOT/scripts/state-manager.sh" > "$TEST_TMP_DIR/blocked-state.out" 2>&1 || rc=$?
+if [[ "$rc" -ne 0 ]] &&
+   ! grep -q 'SUCCESS:' "$TEST_TMP_DIR/blocked-state.out" &&
+   grep -qx 'preserve me' "$blocked_state/state.json/sentinel"; then
+    test_pass
+else
+    test_fail "initialization claimed it wrote a blocked state file"
+fi
+
+test_case "JSON state initialization preserves corrupted data if its backup fails"
+corrupt_state="$TEST_TMP_DIR/corrupt-json-state"
+mkdir -p "$corrupt_state"
+printf 'preserve corrupt bytes\n' > "$corrupt_state/state.json"
+rc=0
+OCTOPUS_WORKFLOW_STATE_DIR="$corrupt_state" bash -c '
+    source "$1"
+    mv() {
+        if [[ -e "$2" || -L "$2" ]]; then
+            printf "%s\n" "archive already visible at move"
+        fi
+        return 1
+    }
+    if init_state; then exit 0; else exit $?; fi
+' test "$PROJECT_ROOT/scripts/state-manager.sh" > "$TEST_TMP_DIR/corrupt-state.out" 2>&1 || rc=$?
+if [[ "$rc" -ne 0 ]] &&
+   ! grep -q 'SUCCESS:' "$TEST_TMP_DIR/corrupt-state.out" &&
+   ! grep -q 'archive already visible at move' "$TEST_TMP_DIR/corrupt-state.out" &&
+   grep -qx 'preserve corrupt bytes' "$corrupt_state/state.json" &&
+   [[ -z "$(find "$corrupt_state" -name 'state.json.corrupt.*' -print)" ]]; then
+    test_pass
+else
+    test_fail "failed recovery changed the corrupt state or exposed an empty archive"
+fi
+
+test_case "two JSON recoveries in the same second retain both archives"
+repeated_state="$TEST_TMP_DIR/repeated-json-recovery"
+mkdir -p "$repeated_state"
+if OCTOPUS_WORKFLOW_STATE_DIR="$repeated_state" bash -c '
+    source "$1"
+    date() {
+        if [[ "$*" == "+%s" ]]; then
+            printf "%s\n" 1700000000
+        else
+            command date "$@"
+        fi
+    }
+    printf "%s\n" "first corrupt state" > "$STATE_FILE"
+    init_state &&
+        printf "%s\n" "second corrupt state" > "$STATE_FILE" &&
+        init_state &&
+        jq -e "type == \"object\"" "$STATE_FILE" >/dev/null
+' test "$PROJECT_ROOT/scripts/state-manager.sh" > "$TEST_TMP_DIR/repeated-state.out" 2>&1 &&
+   grep -qFx 'first corrupt state' "$repeated_state"/state.json.corrupt.* &&
+   grep -qFx 'second corrupt state' "$repeated_state"/state.json.corrupt.*; then
+    test_pass
+else
+    test_fail "recovery replaced an earlier corrupt-state archive or failed to restore valid state"
+fi
+
+state_manager="$PROJECT_ROOT/scripts/state-manager.sh"
+
+test_case "Updating an unknown blocker fails without replacing the state or backup"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/unknown-blocker"
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    description='Waiting for "review"'
+    "$state_manager" init_state >/dev/null &&
+        "$state_manager" write_blocker "$description" 2 >/dev/null &&
+        cp "$saved" "$TEST_TMP_DIR/blocker-state-before" &&
+        cp "$backup" "$TEST_TMP_DIR/blocker-backup-before" || exit 1
+
+    if "$state_manager" update_blocker_status 'Waiting for review' resolved \
+        > "$TEST_TMP_DIR/blocker.out" 2> "$TEST_TMP_DIR/blocker.err"; then
+        exit 1
+    fi
+    [[ ! -s "$TEST_TMP_DIR/blocker.out" ]] &&
+        grep -Fq 'No workflow blocker matches that description' "$TEST_TMP_DIR/blocker.err" &&
+        cmp -s "$TEST_TMP_DIR/blocker-state-before" "$saved" &&
+        cmp -s "$TEST_TMP_DIR/blocker-backup-before" "$backup" &&
+        "$state_manager" update_blocker_status "$description" resolved >/dev/null &&
+        jq -e --arg desc "$description" \
+            '.blockers | length == 1 and (.[0] | .description == $desc and .status == "resolved")' \
+            "$saved" >/dev/null &&
+        cmp -s "$TEST_TMP_DIR/blocker-state-before" "$backup"
+); then test_pass; else test_fail "unknown blocker was accepted or the valid retry failed"; fi
+
+for invalid_sample in '' 'null' '42' '[]' $'{}\n{}' '{' $'{"legacy":"\377"}' \
+    '{"legacy":NaN}' '{"legacy":Infinity}'; do
+    test_case "JSON state rejects and archives $(printf '%q' "$invalid_sample")"
+    invalid_state="$(mktemp -d "$TEST_TMP_DIR/invalid-json.XXXXXX")"
+    printf '%s' "$invalid_sample" > "$invalid_state/state.json"
+    cp "$invalid_state/state.json" "$invalid_state/original"
+    invalid_state_cli=(env "OCTOPUS_WORKFLOW_STATE_DIR=$invalid_state" "$state_manager")
+    if (
+        if "${invalid_state_cli[@]}" read_state > "$invalid_state/output" 2>/dev/null; then
+            exit 1
+        fi
+        [[ ! -s "$invalid_state/output" ]] &&
+            "${invalid_state_cli[@]}" init_state >/dev/null 2>&1 &&
+            cmp -s "$invalid_state/original" "$invalid_state"/state.json.corrupt.* &&
+            "${invalid_state_cli[@]}" read_state | jq -es 'length == 1 and .[0].metrics.phases_completed == 0' >/dev/null
+    ); then test_pass; else test_fail "invalid state was returned or recovery lost its original bytes"; fi
+done
+
+test_case "JSON state updates preserve current state and contents of a blocked backup path"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/blocked-backup"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    previous="$TEST_TMP_DIR/before-backup-update.json"
+    "$manager" init_state >/dev/null && cp "$saved" "$previous" || exit 1
+    mkdir "$backup" || exit 1
+    printf 'existing entry\n' > "$backup/state.json" || exit 1
+
+    if "$manager" set_current_workflow develop 3 > "$TEST_TMP_DIR/backup.out" 2> "$TEST_TMP_DIR/backup.err"; then
+        exit 1
+    fi
+    [[ ! -s "$TEST_TMP_DIR/backup.out" ]] &&
+        grep -Fq 'State backup destination is not a regular file' "$TEST_TMP_DIR/backup.err" &&
+        cmp -s "$previous" "$saved" &&
+        grep -Fxq 'existing entry' "$backup/state.json" &&
+        [[ -z "$(find "$OCTOPUS_WORKFLOW_STATE_DIR" -name 'state.json.tmp.*' -print)" ]] || exit 1
+
+    mv "$backup" "$TEST_TMP_DIR/previous-backup-directory" &&
+        "$manager" set_current_workflow develop 3 >/dev/null &&
+        cmp -s "$previous" "$backup" &&
+        cp "$saved" "$previous" &&
+        "$manager" set_current_workflow deliver 4 >/dev/null &&
+        cmp -s "$previous" "$backup" &&
+        [[ "$("$manager" get_current_workflow)" == deliver ]]
+); then test_pass; else test_fail "the update did not preserve state and retry after the backup path was cleared"; fi
+
+test_case "A partial backup copy preserves the last good backup and active workflow state"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/partial-backup"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    "$manager" init_state >/dev/null &&
+        "$manager" set_current_workflow develop 3 >/dev/null &&
+        cp "$saved" "$TEST_TMP_DIR/state-before-copy-failure.json" &&
+        cp "$backup" "$TEST_TMP_DIR/backup-before-copy-failure.json" || exit 1
+
+    if bash -c '
+        source "$1"
+        cp() {
+            case "$2" in
+                "$BACKUP_FILE"|"$BACKUP_FILE".tmp.*)
+                    printf "partial copy\n" > "$2"
+                    printf "simulated backup copy failure\n" >&2
+                    return 1
+                    ;;
+            esac
+            command cp "$@"
+        }
+        set_current_workflow deliver 4
+    ' test "$manager" > "$TEST_TMP_DIR/partial-backup.out" 2> "$TEST_TMP_DIR/partial-backup.err"; then
+        exit 1
+    fi
+    [[ ! -s "$TEST_TMP_DIR/partial-backup.out" ]] &&
+        grep -Fq 'simulated backup copy failure' "$TEST_TMP_DIR/partial-backup.err" &&
+        cmp -s "$TEST_TMP_DIR/state-before-copy-failure.json" "$saved" &&
+        cmp -s "$TEST_TMP_DIR/backup-before-copy-failure.json" "$backup" &&
+        [[ -z "$(find "$OCTOPUS_WORKFLOW_STATE_DIR" -name 'state.json*.tmp.*' -print)" ]] &&
+        "$manager" set_current_workflow deliver 4 >/dev/null &&
+        cmp -s "$TEST_TMP_DIR/state-before-copy-failure.json" "$backup" &&
+        [[ "$("$manager" get_current_workflow)" == deliver ]]
+); then test_pass; else test_fail "a failed backup copy damaged recovery data or could not be retried"; fi
+
+test_case "JSON state updates preserve a backup that is read-only at publication"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/read-only-backup"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    "$manager" init_state >/dev/null &&
+        "$manager" set_current_workflow develop 3 >/dev/null &&
+        cp "$backup" "$TEST_TMP_DIR/backup-before-read-only.json" &&
+        chmod 400 "$backup" || exit 1
+
+    if "$manager" set_current_workflow deliver 4 > "$TEST_TMP_DIR/read-only-backup.out" 2>&1; then
+        exit 1
+    fi
+    grep -Fq 'State backup destination is not writable' "$TEST_TMP_DIR/read-only-backup.out" &&
+        cmp -s "$TEST_TMP_DIR/backup-before-read-only.json" "$backup" &&
+        [[ "$("$manager" get_current_workflow)" == develop ]] &&
+        chmod 600 "$backup" || exit 1
+
+    if bash -c '
+        source "$1"
+        cp() {
+            command cp "$@" || return 1
+            chmod 400 "$BACKUP_FILE"
+        }
+        set_current_workflow deliver 4
+    ' test "$manager" > "$TEST_TMP_DIR/read-only-after-staging.out" 2>&1; then
+        exit 1
+    fi
+    grep -Fq 'State backup destination is not writable' "$TEST_TMP_DIR/read-only-after-staging.out" &&
+        cmp -s "$TEST_TMP_DIR/backup-before-read-only.json" "$backup" &&
+        [[ "$("$manager" get_current_workflow)" == develop ]]
+); then test_pass; else test_fail "the update replaced a read-only backup"; fi
+
+test_case "A privileged workflow writer honors the backup owner's write bit"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/privileged-backup"
+    manager="$PROJECT_ROOT/scripts/state-manager.sh"
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    "$manager" init_state >/dev/null &&
+        "$manager" set_current_workflow develop 3 >/dev/null &&
+        cp "$saved" "$TEST_TMP_DIR/state-before-privileged-write.json" &&
+        cp "$backup" "$TEST_TMP_DIR/backup-before-privileged-write.json" || exit 1
+
+    if bash -c '
+        source "$1"
+        cp() {
+            command cp "$@" || return 1
+            chmod 460 "$BACKUP_FILE"
+        }
+        python3() {
+            if [[ "${4:-}" == "$BACKUP_FILE" ]]; then
+                # Model root access for this call without requiring a privileged runner.
+                command python3 -I -c "
+import os
+import sys
+os.geteuid = lambda: 0
+os.access = lambda *args: True
+exec(compile(sys.stdin.read(), \"backup publication\", \"exec\"))
+" "$3" "$4"
+            else
+                command python3 "$@"
+            fi
+        }
+        set_current_workflow deliver 4
+    ' test "$manager" > "$TEST_TMP_DIR/privileged-backup.out" 2>&1; then
+        exit 1
+    fi
+    grep -Fq 'State backup destination is not writable' "$TEST_TMP_DIR/privileged-backup.out" &&
+        cmp -s "$TEST_TMP_DIR/backup-before-privileged-write.json" "$backup" &&
+        cmp -s "$TEST_TMP_DIR/state-before-privileged-write.json" "$saved" &&
+        [[ -z "$(find "$OCTOPUS_WORKFLOW_STATE_DIR" -name 'state.json*.tmp.*' -print)" ]]
+); then test_pass; else test_fail "a privileged state update replaced an owner-read-only backup"; fi
+
+test_case "JSON state mutations refuse malformed input and preserve the current backup"
+if (
+    mutation_state="$TEST_TMP_DIR/invalid-json-mutation"
+    mkdir -p "$mutation_state"
+    mutation_cli=(env "OCTOPUS_WORKFLOW_STATE_DIR=$mutation_state" "$state_manager")
+    printf 'previous backup\n' > "$mutation_state/original-backup"
+    for invalid_sample in $'{"legacy":"\377","blockers":[]}' '{"legacy":NaN,"blockers":[]}'; do
+        printf '%s\n' "$invalid_sample" > "$mutation_state/original"
+        for operation in set_current_workflow write_decision write_blocker \
+            update_blocker_status update_context update_metrics; do
+            cp "$mutation_state/original" "$mutation_state/state.json"
+            cp "$mutation_state/original-backup" "$mutation_state/state.json.backup"
+            case "$operation" in
+                set_current_workflow) args=(develop 3) ;;
+                write_decision) args=(3 decision rationale) ;;
+                write_blocker) args=(description 3) ;;
+                update_blocker_status) args=(description resolved) ;;
+                update_context) args=(3 context) ;;
+                update_metrics) args=(phases_completed 1) ;;
+            esac
+            if "${mutation_cli[@]}" "$operation" "${args[@]}" > "$mutation_state/output" 2>&1 ||
+               ! grep -Fq 'State file is corrupted' "$mutation_state/output" ||
+               ! cmp -s "$mutation_state/original" "$mutation_state/state.json" ||
+               ! cmp -s "$mutation_state/original-backup" "$mutation_state/state.json.backup"; then
+                printf 'Mutation %s did not preserve invalid state and its backup\n' "$operation"
+                exit 1
+            fi
+        done
+    done
+); then test_pass; else test_fail "a mutation bypassed state document validation"; fi
+
+test_case "Execution-time metrics reject invalid values and preserve legacy counters"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/execution-time"
+    mkdir -p "$OCTOPUS_WORKFLOW_STATE_DIR" || exit 1
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    printf '{"legacy":true}\n' > "$saved"
+    printf '{"older":true}\n' > "$backup"
+    cp "$saved" "$TEST_TMP_DIR/execution-time-original" &&
+        cp "$backup" "$TEST_TMP_DIR/execution-time-backup" || exit 1
+
+    failures=0
+    for value in null true '"late"' '[]' '{}' NaN Infinity +12 012 .5 12. 1e 1e309; do
+        cp "$TEST_TMP_DIR/execution-time-original" "$saved" &&
+            cp "$TEST_TMP_DIR/execution-time-backup" "$backup" || exit 1
+        if "$state_manager" update_metrics execution_time "$value" > "$TEST_TMP_DIR/execution-time.out" 2>&1 ||
+           ! grep -Fq 'Expected finite minutes' "$TEST_TMP_DIR/execution-time.out" ||
+           ! cmp -s "$TEST_TMP_DIR/execution-time-original" "$saved" ||
+           ! cmp -s "$TEST_TMP_DIR/execution-time-backup" "$backup"; then
+            printf 'Execution time accepted invalid value %s or changed saved data\n' "$value"
+            failures=$((failures + 1))
+        fi
+    done
+    [[ "$failures" -eq 0 ]] &&
+        "$state_manager" update_metrics execution_time $' \t1.25e+0\r\n' >/dev/null &&
+        cmp -s "$TEST_TMP_DIR/execution-time-original" "$backup" &&
+        "$state_manager" update_metrics execution_time -0.25 >/dev/null &&
+        jq -e '.legacy and .metrics.total_execution_time_minutes == 1' "$saved" >/dev/null &&
+        jq -e '.metrics.total_execution_time_minutes == 1.25' "$backup" >/dev/null
+); then test_pass; else test_fail "execution-time metric validation or numeric accumulation failed"; fi
+
+test_case "An overflowing execution-time total preserves the saved state and backup"
+if (
+    export OCTOPUS_WORKFLOW_STATE_DIR="$TEST_TMP_DIR/execution-time-overflow"
+    mkdir -p "$OCTOPUS_WORKFLOW_STATE_DIR" || exit 1
+    saved="$OCTOPUS_WORKFLOW_STATE_DIR/state.json"
+    backup="$saved.backup"
+    printf '{"metrics":{"total_execution_time_minutes":1e308}}\n' > "$saved"
+    printf '{}\n' > "$backup"
+    cp "$saved" "$TEST_TMP_DIR/overflow-original" &&
+        cp "$backup" "$TEST_TMP_DIR/overflow-backup" || exit 1
+
+    if "$state_manager" update_metrics execution_time 1e308 > "$TEST_TMP_DIR/overflow.out" 2>&1; then
+        exit 1
+    fi
+    grep -Fq 'Execution time total is out of range' "$TEST_TMP_DIR/overflow.out" &&
+        cmp -s "$TEST_TMP_DIR/overflow-original" "$saved" &&
+        cmp -s "$TEST_TMP_DIR/overflow-backup" "$backup"
+); then test_pass; else test_fail "an overflowing execution-time total changed saved data"; fi
+
+test_case "JSON state preserves an existing object and refuses to archive it if validation cannot run"
+valid_state="$TEST_TMP_DIR/valid-json-state"
+mkdir -p "$valid_state"
+printf '\n{ "legacy": 9223372036854775809, "label": "caf\303\251" }\n\n' > "$valid_state/state.json"
+cp "$valid_state/state.json" "$valid_state/original"
+if (
+    if OCTOPUS_WORKFLOW_STATE_DIR="$valid_state" bash -c '
+        source "$1"
+        python3() {
+            # An unhandled Python exception exits 1, including a MemoryError
+            # while opening or decoding the live file.
+            if [[ "${3:-}" == "$STATE_FILE" ]]; then return 1; fi
+            command python3 "$@"
+        }
+        init_state
+    ' test "$state_manager" >/dev/null 2>&1; then
+        exit 1
+    fi
+    OCTOPUS_WORKFLOW_STATE_DIR="$valid_state" "$state_manager" init_state >/dev/null &&
+        OCTOPUS_WORKFLOW_STATE_DIR="$valid_state" "$state_manager" read_state > "$valid_state/output" &&
+        cmp -s "$valid_state/original" "$valid_state/state.json" &&
+        cmp -s "$valid_state/original" "$valid_state/output" &&
+        [[ -z "$(find "$valid_state" -name 'state.json.corrupt.*' -print)" ]]
+); then test_pass; else test_fail "a valid existing state object was changed or archived"; fi
+
+test_case "JSON state preserves valid data beyond the validator nesting limit"
+deep_state="$TEST_TMP_DIR/deep-json-state"
+mkdir -p "$deep_state"
+python3 -c 'print("{\"legacy\":" + "[" * 2000 + "0" + "]" * 2000 + "}")' > "$deep_state/original"
+cp "$deep_state/original" "$deep_state/state.json"
+if ! jq empty "$deep_state/original" >/dev/null 2>&1; then
+    test_skip "installed jq does not accept this nesting depth"
+elif (
+    if ! OCTOPUS_WORKFLOW_STATE_DIR="$deep_state" "$state_manager" init_state > "$deep_state/init.log" 2>&1; then
+        grep -Fq 'Could not validate workflow state' "$deep_state/init.log" || exit 1
+    fi
+    cmp -s "$deep_state/original" "$deep_state/state.json" &&
+        [[ -z "$(find "$deep_state" -name 'state.json.corrupt.*' -print)" ]]
+); then test_pass; else test_fail "a decoder depth limit triggered corrupt-state recovery"; fi
+
+test_case "overlapping JSON state mutations preserve both increments"
+if python3 - "$PROJECT_ROOT/scripts/state-manager.sh" "$TEST_TMP_DIR" <<'PYTEST'
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+manager = Path(sys.argv[1])
+fixture = Path(sys.argv[2]) / "state-writer-lock"
+binaries = fixture / "bin"
+binaries.mkdir(parents=True)
+jq = binaries / "jq"
+jq.write_text("""#!/usr/bin/env bash
+set -e
+if [[ "${STATE_TEST_PAUSE:-0}" == 1 && "$1" == '.metrics.phases_completed += 1' ]]; then
+    "$STATE_TEST_REAL_JQ" "$@" > "$STATE_TEST_CONTROL/result"
+    touch "$STATE_TEST_CONTROL/read"
+    until [[ -e "$STATE_TEST_CONTROL/release" ]]; do sleep 0.02; done
+    cat "$STATE_TEST_CONTROL/result"
+else
+    exec "$STATE_TEST_REAL_JQ" "$@"
+fi
+""")
+jq.chmod(0o755)
+state = fixture / "state"
+env = dict(os.environ, OCTOPUS_WORKFLOW_STATE_DIR=str(state),
+           STATE_TEST_REAL_JQ=shutil.which("jq"), STATE_TEST_CONTROL=str(fixture),
+           PATH=str(binaries) + os.pathsep + os.environ["PATH"])
+subprocess.run(["bash", str(manager), "init_state"], env=env, stdout=subprocess.DEVNULL, check=True)
+command = ["bash", str(manager), "update_metrics", "phases_completed", "1"]
+first = subprocess.Popen(command, env=dict(env, STATE_TEST_PAUSE="1"), stdout=subprocess.DEVNULL)
+second = None
+try:
+    deadline = time.monotonic() + 5
+    while not (fixture / "read").exists():
+        if first.poll() is not None or time.monotonic() > deadline:
+            raise AssertionError("first writer did not pause after reading state")
+        time.sleep(0.02)
+    descriptor = os.open(state, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = False
+        except BlockingIOError:
+            held = True
+    finally:
+        os.close(descriptor)
+    second = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL)
+    if not held:
+        # Reproduce the lost update by publishing the second result before the
+        # first writer releases its already computed result.
+        assert second.wait(timeout=5) == 0
+    (fixture / "release").touch()
+    assert first.wait(timeout=5) == 0
+    assert second.wait(timeout=5) == 0
+    result = json.loads((state / "state.json").read_text())
+    assert result["metrics"]["phases_completed"] == 2, result["metrics"]
+    assert held, "writer did not hold the directory lock while reading state"
+finally:
+    (fixture / "release").touch()
+    for process in (first, second):
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+PYTEST
+then
+    test_pass
+else
+    test_fail "JSON state mutations lost an overlapping write"
+fi
+
+test_case "JSON state queries reject corrupted input without displaying partial results"
+if (
+    query_state="$TEST_TMP_DIR/state-queries"
+    mkdir -p "$query_state"
+    query=(env "OCTOPUS_WORKFLOW_STATE_DIR=$query_state" "$PROJECT_ROOT/scripts/state-manager.sh")
+    [[ "$("${query[@]}" get_current_phase)" == null &&
+       "$("${query[@]}" get_context develop)" == null &&
+       "$("${query[@]}" get_decisions)" == '[]' &&
+       "$("${query[@]}" get_active_blockers)" == '[]' ]] || exit 1
+
+    valid='{"current_workflow":"develop","current_phase":"3","context":{"develop":"saved"},"decisions":[{"phase":"3"}],"blockers":[{"status":"active"}]}'
+    printf '%s\n' "$valid" > "$query_state/state.json"
+    [[ "$("${query[@]}" get_current_workflow)" == develop &&
+       "$("${query[@]}" get_current_phase)" == 3 &&
+       "$("${query[@]}" get_context develop)" == saved ]] &&
+    "${query[@]}" get_decisions all | jq -e 'length == 1' >/dev/null &&
+    "${query[@]}" get_decisions 3 | jq -e '.phase == "3"' >/dev/null &&
+    "${query[@]}" get_active_blockers | jq -e '.status == "active"' >/dev/null &&
+    "${query[@]}" show_summary | grep -Fx 'Active Blockers: 1' >/dev/null || exit 1
+
+    failures=0
+    for suffix in ',"legacy":NaN}' $',"legacy":"\377"}' $'}\n{}'; do
+        printf '%s%s\n' "${valid%\}}" "$suffix" > "$query_state/original"
+        cp "$query_state/original" "$query_state/state.json"
+        for operation in get_current_workflow get_current_phase get_context \
+            get_decisions get_active_blockers show_summary; do
+            args=("$operation")
+            case "$operation" in
+                get_context) args+=(develop) ;;
+                get_decisions) args+=(3) ;;
+            esac
+            if "${query[@]}" "${args[@]}" > "$query_state/stdout" 2> "$query_state/stderr" ||
+               [[ -s "$query_state/stdout" ]] ||
+               ! grep -Fq 'State file is corrupted' "$query_state/stderr"; then
+                printf 'State query %s did not reject %q\n' "$operation" "$suffix"
+                failures=$((failures + 1))
+            fi
+        done
+        cmp -s "$query_state/original" "$query_state/state.json" || exit 1
+    done
+    [[ "$failures" -eq 0 ]]
+); then test_pass; else test_fail "a state query accepted invalid saved data"; fi
+
+test_case "JSON state queries and Markdown export reject a non-file at the saved state path"
+if (
+    query_state="$TEST_TMP_DIR/non-file-state"
+    mkdir -p "$query_state/state.json"
+    query=(env "OCTOPUS_WORKFLOW_STATE_DIR=$query_state" "$PROJECT_ROOT/scripts/state-manager.sh")
+    printf 'Previous report\n' > "$query_state/previous-report"
+    cp "$query_state/previous-report" "$query_state/STATE.md"
+    failures=0
+    for path_type in directory dangling-link; do
+        for operation in get_current_workflow get_current_phase get_context \
+            get_decisions get_active_blockers show_summary read_state write_state_md; do
+            if "${query[@]}" "$operation" > "$query_state/stdout" 2> "$query_state/stderr" ||
+               [[ -s "$query_state/stdout" ]] ||
+               ! grep -Fq 'State destination is not a regular file' "$query_state/stderr"; then
+                printf 'State command %s did not reject %s\n' "$operation" "$path_type"
+                failures=$((failures + 1))
+            fi
+        done
+        cmp -s "$query_state/previous-report" "$query_state/STATE.md" || exit 1
+        if [[ "$path_type" == directory ]]; then
+            rmdir "$query_state/state.json"
+            ln -s missing.json "$query_state/state.json"
+        fi
+    done
+    [[ "$failures" -eq 0 && -L "$query_state/state.json" && ! -e "$query_state/state.json" ]]
+); then test_pass; else test_fail "an unusable state file was treated as missing"; fi
+
 test_summary

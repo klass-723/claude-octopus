@@ -63,10 +63,10 @@ elif [[ -f ".octo-continue.md" ]]; then
 fi
 ```
 
-**If a handoff file was found**, display its contents to the user as context. Then continue
-to Phase 1 to load the full state. The handoff file provides a quick overview; `.octo/STATE.md`
-provides the authoritative state. If the legacy `.octo-continue.md` was shown, tell the user it
-is no longer updated and can be deleted from the project.
+**If a handoff file was found**, display its contents to the user as context and record
+that a handoff is available. Continue to Phase 1 to check for a portable feature
+or saved project state. If the legacy `.octo-continue.md` was shown, tell the user
+that file is no longer updated.
 
 ### Phase 1: Check Project Initialization
 
@@ -83,26 +83,32 @@ An unambiguous feature recovers intent, decisions, open markers and stable compl
 
 A feature with a spec only resumes planning. A feature with plan/tasks resumes pending implementation through the same policy, clarification, analysis and wave-validation gates. Run the returned decision batch once through the host's native question tool before the next plan/develop boundary. Keep skipped decisions open.
 
-#### Step 1: Verify .octo/ Directory Exists
+#### Step 1: Verify saved project state
+
+Run this check after the portable feature path, if that path did not restore a
+feature or request a selection.
 
 ```bash
-if [[ ! -d ".octo" ]]; then
-    echo "No project state found"
-    exit 1
+if [[ -f ".octo/STATE.md" && -r ".octo/STATE.md" ]]; then
+    printf '%s\n' "Project state available"
+else
+    printf '%s\n' "Project state unavailable"
 fi
 ```
 
-**If .octo/ does not exist but Step 0 found a handoff file**, display its contents and
-offer to start a new session based on that context.
+- **Project state available.** Continue to Phase 2 to load the saved state.
+- **Project state unavailable and Step 0 found a handoff.** Offer to start a new
+  session using the handoff as context. Stop before Phase 2.
 
-**If neither exists, display:**
+If project state is unavailable and Step 0 found no handoff, display the
+following message and stop before Phase 2.
 
 ```markdown
 ## Session Restoration Failed
 
 **No project state found.**
 
-There is no machine-local `.octo/` directory. Check the portable feature artifacts before treating this as a fresh project.
+No readable `.octo/STATE.md`, portable feature, or session handoff was found.
 
 ### Get Started
 
@@ -119,15 +125,20 @@ This will:
 3. Create session state you can resume later
 ```
 
-**Stop here** - do not proceed to Phase 2.
-
 
 ### Phase 2: Read Current State
 
 #### Step 1: Execute octo-state.sh read_state
 
+Run the bundled helper from the project directory so it reads that project's
+`.octo/STATE.md`. If neither plugin-root variable is set and the plugin is
+installed elsewhere, replace the fallback with the installed plugin root.
+Resolve the root in each shell call. If a state or context read fails, report
+the error before attempting to restore the session.
+
 ```bash
-./scripts/octo-state.sh read_state
+OCTO_ROOT="${CLAUDE_PLUGIN_ROOT:-${CODEX_PLUGIN_ROOT:-${HOME}/.claude-octopus/plugin}}"
+bash "$OCTO_ROOT/scripts/octo-state.sh" read_state
 ```
 
 **Expected output format:**
@@ -153,7 +164,8 @@ Extract these key values:
 #### Step 1: Get Context Tier (Auto Mode)
 
 ```bash
-./scripts/octo-state.sh get_context_tier auto
+OCTO_ROOT="${CLAUDE_PLUGIN_ROOT:-${CODEX_PLUGIN_ROOT:-${HOME}/.claude-octopus/plugin}}"
+bash "$OCTO_ROOT/scripts/octo-state.sh" get_context_tier auto
 ```
 
 This automatically selects the appropriate context tier based on current status:
@@ -416,8 +428,9 @@ When ready to continue:
 
 **Good:**
 ```bash
-./scripts/octo-state.sh read_state
-./scripts/octo-state.sh get_context_tier auto
+OCTO_ROOT="${CLAUDE_PLUGIN_ROOT:-${CODEX_PLUGIN_ROOT:-${HOME}/.claude-octopus/plugin}}"
+bash "$OCTO_ROOT/scripts/octo-state.sh" read_state
+bash "$OCTO_ROOT/scripts/octo-state.sh" get_context_tier auto
 ```
 
 **Poor:**

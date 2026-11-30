@@ -516,6 +516,104 @@ run_watched_fixture() {
     )
 }
 
+run_tangle_spawn_retry_fixture() (
+    local mode="$1" refusal="${2:-circuit}" persist="${3:-true}"
+    local task="tangle-contract-$mode-$refusal-$persist"
+    local refusal_marker="$TEST_TMP_DIR/$task.refused"
+    mock_command codex 'exit 0'
+    source "$PROJECT_ROOT/scripts/async-tmux-features.sh"
+    TMUX_MODE="$mode"
+    FAKE_SCENARIO=success
+    CODEX_SUBAGENT_PREAMBLE=""
+    OCTO_ALLOWED_PROVIDERS="codex claude"
+    OCTOPUS_ACTIVE_TANGLE_AGENTS=()
+    tmux_spawn_pane() { :; }
+    is_provider_available() {
+        [[ "$refusal" != circuit || "$1" != codex || ! -e "$refusal_marker" ]]
+    }
+    octo_quota_is_dead() {
+        [[ "$refusal" == quota && "$1" == codex && -e "$refusal_marker" ]]
+    }
+    enforce_context_budget() {
+        # Spawn has already written "planned" when it prepares the prompt.
+        [[ "$3" != codex ]] || touch "$refusal_marker"
+        printf '%s\n' "$1"
+    }
+
+    if [[ "$persist" == false ]]; then
+        # Inject a terminal write failure after the real planned record.
+        octo_run_contract_finish_background() { return 74; }
+        log() { printf '%s\n' "$*" >&2; }
+        local rc=0
+        tangle_spawn_subtask codex "Implement the fixture" "$task" reviewer "Subtask" 0 || rc=$?
+        [[ "$rc" == 1 && -z "$TANGLE_SPAWNED_PID" &&
+           "$(transitions_for "spawn-$task")" == planned &&
+           -z "$(transitions_for "spawn-${task}:attempt-2")" ]] &&
+            grep -Fq "Unable to persist skipped execution contract for background task $task" "$TEST_TMP_DIR/$task.log"
+        return
+    fi
+
+    tangle_spawn_subtask codex "Implement the fixture" "$task" reviewer "Subtask" 0 || return 1
+    [[ "$TANGLE_SPAWNED_PID" =~ ^[1-9][0-9]*$ &&
+       "${OCTOPUS_ACTIVE_TANGLE_AGENTS[0]}" == claude-sonnet &&
+       "$(transitions_for "spawn-$task")" == planned,skipped ]] || return 1
+
+    local deadline=$((SECONDS + 10))
+    while (( SECONDS < deadline )); do
+        if [[ "$(run_contract_latest_transition "spawn-${task}:attempt-2")" == contributed ]]; then
+            [[ -f "$RESULTS_DIR/claude-sonnet-$task.md" ]]
+            return
+        fi
+        sleep 0.1
+    done
+    return 1
+)
+
+test_case "Tangle reports a recorded health failure as refusal before launch"
+if (
+    export FAKE_SCENARIO=health-fail
+    rc=0
+    pid=$(spawn_agent_capture_pid kimi 'Inert health check' tangle-health-refusal reviewer tangle) || rc=$?
+    [[ "$rc" == 75 && -z "$pid" &&
+       "$(run_contract_latest_transition spawn-tangle-health-refusal)" == failed &&
+       ! -e "$RESULTS_DIR/kimi-tangle-health-refusal.md" ]]
+); then
+    test_pass
+else
+    test_fail "health rejection was not a definite pre-launch refusal"
+fi
+
+test_case "Tangle does not report a pre-launch refusal if recording the health failure fails"
+if (
+    export FAKE_SCENARIO=health-fail FAKE_CONTRACT_PERSISTENCE_FAIL=true
+    rc=0
+    pid=$(spawn_agent_capture_pid kimi 'Inert health check' tangle-health-ledger-fail reviewer tangle) || rc=$?
+    [[ "$rc" == 1 && -z "$pid" &&
+       "$(run_contract_latest_transition spawn-tangle-health-ledger-fail)" == starting ]]
+); then
+    test_pass
+else
+    test_fail "an unrecorded health failure authorized another launch"
+fi
+
+for tmux_mode in false true; do
+    test_case "Tangle retries a refused spawn with a new contract seat (tmux=$tmux_mode)"
+    if run_tangle_spawn_retry_fixture "$tmux_mode"; then
+        test_pass
+    else
+        test_fail "Tangle lost the worker PID, logical task ID, or distinct contract records"
+    fi
+done
+
+for refusal in circuit quota; do
+    test_case "Tangle stops when recording a $refusal refusal fails"
+    if run_tangle_spawn_retry_fixture false "$refusal" false 2>"$TEST_TMP_DIR/tangle-contract-false-$refusal-false.log"; then
+        test_pass
+    else
+        test_fail "Tangle retried without a persisted terminal record or failed to report the write error"
+    fi
+done
+
 test_case "environment failure terminates the seat before provider launch"
 if run_external_fixture environment-fail environment-fail; then
     test_fail "spawn ignored failed environment construction"
@@ -926,6 +1024,22 @@ if [[ "$prompt_equal" == true && "$expected_equal" == true && "$byte_count_equal
     test_pass
 else
     test_fail "prompt frame mismatch (provider=$prompt_equal expected=$expected_equal bytes=$byte_count_equal metadata=$metadata_equal redaction=$original_absent)"
+fi
+
+test_case "a replacement spawn omits the previous provider checkpoint from its prompt"
+if (
+    load_agent_checkpoint() { printf '%s\n' '{"partial_output":"Previous seat fixture output"}'; }
+    CAPTURED_PROVIDER_PROMPT_FILE="$TEST_TMP_DIR/checkpoint-default" \
+        run_external_fixture success checkpoint-default fake-api reviewer tangle &&
+    OCTOPUS_TANGLE_REUSE_CHECKPOINT=false CAPTURED_PROVIDER_PROMPT_FILE="$TEST_TMP_DIR/checkpoint-replacement" \
+        run_external_fixture success checkpoint-replacement fake-api reviewer tangle &&
+    grep -F 'Previous seat fixture output' "$TEST_TMP_DIR/checkpoint-default" >/dev/null &&
+    grep -F 'External success fixture' "$TEST_TMP_DIR/checkpoint-replacement" >/dev/null &&
+    ! grep -F 'Previous seat fixture output' "$TEST_TMP_DIR/checkpoint-replacement" >/dev/null
+); then
+    test_pass
+else
+    test_fail "checkpoint selection changed ordinary spawn or sent old output to the replacement"
 fi
 
 test_case "spawn writes the nonce beside launcher Output without changing prompt bytes"

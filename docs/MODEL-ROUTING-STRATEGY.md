@@ -55,6 +55,42 @@ Fresh configurations adopt the new roster. Existing environment pins, session
 overrides, and `providers.json` settings retain precedence and are not silently
 rewritten.
 
+## OpenAI GPT-5.4 and GPT-5.5 API catalog, 2026-11-29
+
+GPT-5.4, GPT-5.4 Pro, GPT-5.5 and GPT-5.5 Pro accept text and images and
+support reasoning. Each has a 1,050,000-token API context window and a
+128,000-token output limit. Octopus starts with the lowest of the configured
+budget, the transport ceiling and the model context, then subtracts the
+output and overhead reserves.
+
+The published dated IDs for these models share their base model's capability
+and price metadata. Use a dated ID as an explicit pin to dispatch that exact
+snapshot. Automatic routes use the existing base IDs.
+
+GPT-5.5 Pro costs $30 per million input tokens and $180 per million
+output tokens through 272,000 input tokens. Above that threshold, the
+whole request uses $60 and $270 per million tokens, respectively. Its
+Responses API route has no cached-input discount. These are standard API
+estimates in USD. Codex seat access and subscription allowances depend on
+the account.
+
+Capability filters and same-provider fallback comparisons use the corrected
+metadata. Default models, fallback order and explicit model and effort
+selection keep their existing policy.
+
+Sources checked November 29, 2026.
+[GPT-5.4](https://developers.openai.com/api/docs/models/gpt-5.4),
+[GPT-5.4 Pro](https://developers.openai.com/api/docs/models/gpt-5.4-pro),
+[GPT-5.5](https://developers.openai.com/api/docs/models/gpt-5.5),
+[GPT-5.5 Pro](https://developers.openai.com/api/docs/models/gpt-5.5-pro),
+[OpenAI API pricing table](https://developers.openai.com/api/docs/pricing.md).
+
+## OpenCode and OpenRouter catalog refresh, 2026-11-24
+
+The [November 24 catalog review](MODEL-CATALOG-20261124.md) documents the
+updated gateway defaults, OpenCode model limits and token prices, and how the
+resolver preserves saved model choices.
+
 ## Catalog refresh, 2026-11-10
 
 | Model ID | API context limit | Standard USD per MTok, input/output |
@@ -243,6 +279,25 @@ the prompt. Do not add Astra to routine implementation,
 review fleets, councils, security passes, literal tier defaults, or fallback
 chains. Its rollout is limited, and inputs above 272K tokens trigger OpenAI's
 long-context multipliers for the whole request.
+
+Codex CLI 0.171.0 or later supports explicit `codex:gpt-6.2-sol` and
+`codex:gpt-6.2-astra` seats when the account offers the models. Sol suits
+day-to-day coding and review. Reserve Astra for a difficult decision or a
+failed acceptance check that merits a second pass. The bundled Codex catalog
+starts both at `low` effort when the caller leaves effort unset. Octopus
+continues to honor applicable explicit effort and model settings. Automatic
+routes, fallback chains, and bounded escalation targets keep their existing
+models.
+
+The OpenAI standard API input, cached-input and output rates per million
+tokens are $2/$0.10/$10 for Sol and $8/$0.40/$40 for Astra. Above 272K input
+tokens, input and cache rates double and output costs 1.5 times as much for
+the whole request. Octopus estimates standard uncached input and output.
+Codex subscription allowances and other processing tiers use separate billing.
+Sources checked 2026-11-26 include the
+[Codex CLI release](https://github.com/openai/codex/releases/tag/rust-v0.171.0),
+[Sol API reference](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+and [Astra API reference](https://developers.openai.com/api/docs/models/gpt-6.2-astra).
 
 ## Routing rules
 

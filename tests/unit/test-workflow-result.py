@@ -44,7 +44,7 @@ from pathlib import Path
 import sys
 phase = next(arg for arg in sys.argv[1:] if not arg.startswith("--"))
 if phase == "ink" and os.environ.get("FIXTURE_AUDIT_CAPTURE"):
-    Path(os.environ["FIXTURE_AUDIT_CAPTURE"]).write_text(json.dumps({"prompt": sys.argv[2], "strategy": os.environ.get("OCTOPUS_OVERSIZE_STRATEGY")}))
+    Path(os.environ["FIXTURE_AUDIT_CAPTURE"]).write_text(json.dumps({"prompt": sys.argv[2], "strategy": os.environ.get("OCTOPUS_OVERSIZE_STRATEGY"), "delivery_args": sys.argv[3:]}))
     if os.environ.get("FIXTURE_AUDIT_MUTATE"):
         Path("audit-source.txt").write_text("changed during audit\\n")
 if phase == "define" and os.environ.get("FIXTURE_RESEARCH_CAPTURE"):
@@ -131,6 +131,7 @@ sys.exit(1 if mode == "failed" else 0)
             self.assertIn(self.audit_base, request['prompt'])
             self.assertIn('+TAIL_REQUIRES_AUDIT', request['prompt'])
             self.assertEqual(request['strategy'], 'fail')
+            self.assertEqual(request['delivery_args'], ['', '--committed-audit'])
 
     def test_shipping_audit_stops_for_dirty_empty_oversized_or_changing_source(self):
         for generated in (False, True):
@@ -905,13 +906,14 @@ sys.exit(m.main())
 
     def test_actual_define_writer_binds_its_invocation(self):
         source = (ROOT / 'scripts/lib/workflows.sh').read_text()
-        start = source.index('    cat > "$consensus_file" << EOF\n')
+        start = source.index('    cat > "$consensus_file" << EOF')
         end = source.index('\nEOF', start) + len('\nEOF')
         def write_report():
             environment = dict(self.env, consensus_file=str(self.results / 'grasp-consensus-actual.md'),
                                prompt='Define this', consensus='agreed', consensus_source='codex',
                                task_group='fixture')
-            subprocess.run(['bash', '-c', source[start:end]], env=environment, check=True)
+            subprocess.run(['bash', '-c', 'write_report() {\n' + source[start:end] + '\n}\nwrite_report'],
+                           env=environment, check=True)
         self.assertEqual(self.validator(write_report, 'define').returncode, 0)
         self.env['OCTOPUS_WORKFLOW_INVOCATION_ID'] = 'another-invocation'
         result = self.validator(write_report, 'define')

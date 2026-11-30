@@ -176,28 +176,34 @@ probe_single_agent() {
 
     # Apply persona to prompt
     local enhanced_prompt
-    enhanced_prompt=$(apply_persona "$role" "$perspective" "false" "${curated_name_early:-}")
+    if [[ "${OCTOPUS_REFINEMENT_JUDGE:-false}" == true ]]; then
+        # Preserve the complete blind request without project/persona injection.
+        enhanced_prompt="$perspective"
+    else
+        enhanced_prompt=$(apply_persona "$role" "$perspective" "false" "${curated_name_early:-}")
 
-    # v8.21.0: Persona pack override
-    if type get_persona_override_content &>/dev/null 2>&1 && [[ "${OCTOPUS_PERSONA_PACKS:-auto}" != "off" ]]; then
-        local pack_persona
-        pack_persona=$(get_persona_override_content "${curated_name_early:-$agent_type}" 2>/dev/null)
-        if [[ -n "$pack_persona" ]]; then
-            enhanced_prompt="${pack_persona}
+        # v8.21.0: Persona pack override
+        if type get_persona_override_content &>/dev/null 2>&1 && [[ "${OCTOPUS_PERSONA_PACKS:-auto}" != "off" ]]; then
+            local pack_persona
+            pack_persona=$(get_persona_override_content "${curated_name_early:-$agent_type}" 2>/dev/null)
+            if [[ -n "$pack_persona" ]]; then
+                enhanced_prompt="${pack_persona}
 
 ---
 
 ${enhanced_prompt}"
+            fi
         fi
-    fi
 
-    # v9.3.0: Search spiral guard — prevent research agents from token waste (STABLE — static boilerplate)
-    enhanced_prompt="${enhanced_prompt}
+        # v9.3.0: Search spiral guard — prevent research agents from token waste (STABLE — static boilerplate)
+        enhanced_prompt="${enhanced_prompt}
 
 IMPORTANT: If you find yourself searching or grepping more than 3 times in a row without reading files or writing analysis, STOP searching. Consolidate what you've found so far and write your analysis. More searching rarely improves the output — synthesis does."
 
-    # ── VARIABLE SUFFIX ───────────────────────────────────────────────────────
-    # (probe dispatch has minimal variable content — context budget is the boundary)
+        # ── VARIABLE SUFFIX ───────────────────────────────────────────────────────
+        # (probe dispatch has minimal variable content — context budget is the boundary)
+
+    fi
 
     # v8.10.0: Enforce context budget AFTER all injections
     local tokens_in _budget_original_chars _budget_final_chars _budget_compression
@@ -211,6 +217,13 @@ IMPORTANT: If you find yourself searching or grepping more than 3 times in a row
             research_probe_single_record "$task_id" "$agent_type" failed || true
         fi
         return "$_budget_rc"
+    fi
+    if [[ "${OCTOPUS_REFINEMENT_JUDGE:-false}" == true && "$enhanced_prompt" != "$perspective" ]]; then
+        log ERROR "Refinement judge request was altered by the context budget"
+        if declare -F research_probe_single_record >/dev/null 2>&1; then
+            research_probe_single_record "$task_id" "$agent_type" failed || true
+        fi
+        return 2
     fi
     _budget_final_chars=${#enhanced_prompt}
     _budget_compression=none
@@ -1376,8 +1389,7 @@ _grasp_agy_usable() {
 grasp_define() {
     local prompt="$1"
     local probe_results="${2:-}"
-    local task_group
-    task_group=$(date +%s)
+    local consensus_out_var="${3:-}"
 
     echo ""
     octopus_phase_banner "DEFINE (Phase 2/4)" "Consensus Building" "$MAGENTA"
@@ -1449,7 +1461,9 @@ grasp_define() {
     fi
 
     # Build consensus
-    local consensus_file="${RESULTS_DIR}/grasp-consensus-${task_group}.md"
+    local task_group
+    task_group=$(tangle_next_run_id) || return 1
+    local consensus_file="${RESULTS_DIR%/}/grasp-consensus-${task_group}.md"
 
     log INFO "Building consensus from perspectives..."
 
@@ -1501,7 +1515,7 @@ Constraints: $def3"
         fi
     fi
 
-    cat > "$consensus_file" << EOF
+    cat > "$consensus_file" << EOF || return 1
 # GRASP Phase - Problem Definition Consensus
 <!-- octopus-workflow-invocation: ${OCTOPUS_WORKFLOW_INVOCATION_ID:-} -->
 ## Task: $prompt
@@ -1516,6 +1530,9 @@ EOF
     log INFO "Consensus document: $consensus_file"
     if [[ -n "$consensus_source" ]] && declare -F feature_workflow_plan_completed >/dev/null 2>&1; then
         feature_workflow_plan_completed "$consensus_file" "$consensus_source" "$task_group" || true
+    fi
+    if [[ -n "$consensus_out_var" ]]; then
+        printf -v "$consensus_out_var" '%s' "$consensus_file"
     fi
     echo ""
     echo -e "${GREEN}✓${NC} Problem definition saved to: $consensus_file"
@@ -2256,39 +2273,77 @@ tangle_decomposition_json_payload() {
     printf '%s\n' "$raw" | python3 "${BASH_SOURCE[0]%/*}/../tangle-decomposition-json-payload.py"
 }
 
-tangle_decomposition_json_output_usable() {
-    local raw="${1:-}" payload
-    command -v jq >/dev/null 2>&1 || return 1
-    payload="$(tangle_decomposition_json_payload "$raw")" || return 1
-    if ! printf '%s\n' "$payload" | jq -e '
+# Prints the first schema v1 rule the payload breaks, or nothing when it
+# satisfies them all.
+tangle_decomposition_json_rejection_reason() {
+    local payload="${1:-}" reason id scope
+    if ! reason="$(printf '%s\n' "$payload" | jq -r '
       def nonempty: type == "string" and length > 0;
       def pathstr: nonempty and test("^[A-Za-z0-9_.@%+/-]+$");
       def strarr: type == "array" and all(.[]; pathstr) and ((unique|length) == length);
-      (type == "object") and
-      ((keys|sort) == (["schema_version","subtasks"]|sort)) and
-      (.schema_version == 1) and
-      (.subtasks|type == "array" and length >= 1 and length <= 6) and
-      ([.subtasks[].id] == [range(1; (.subtasks|length)+1)]) and
-      all(.subtasks[];
-        (type == "object") and
-        ((keys|sort) == (["creates","files","id","kind","reads","task","title"]|sort)) and
-        (.id|type == "number" and floor == . and . >= 1) and
-        (.kind == "coding" or .kind == "reasoning") and
-        (.title|nonempty) and (.task|nonempty) and
-        (.reads|strarr) and (.files|strarr) and (.creates|strarr) and
-        (if .kind == "coding" then ((.files|length)+(.creates|length) > 0) else ((.files|length)==0 and (.creates|length)==0) end)
-      ) and any(.subtasks[]; .kind == "coding")
-    ' >/dev/null 2>&1; then
-        return 1
+      def subtask_keys: ["creates","files","id","kind","reads","task","title"];
+      def subtask_reason($n):
+        "subtask \($n)" as $label
+        | if type != "object" then "\($label) is not an object"
+          elif (keys|sort) != subtask_keys then
+            (subtask_keys - keys) as $missing | (keys - subtask_keys) as $unknown
+            | "\($label) " + ([
+                (if ($missing|length) > 0 then "is missing " + ($missing|join(", ")) else empty end),
+                (if ($unknown|length) > 0 then "has unknown keys" else empty end)
+              ] | join(" and "))
+          elif (.id|type == "number" and floor == . and . >= 1) | not then "\($label) id is not a positive integer"
+          elif (.kind == "coding" or .kind == "reasoning") | not then "\($label) kind is not coding or reasoning"
+          elif (.title|nonempty) | not then "\($label) title is not a non-empty string"
+          elif (.task|nonempty) | not then "\($label) task is not a non-empty string"
+          elif (.reads|strarr) | not then "\($label) reads is not an array of unique concrete paths"
+          elif (.files|strarr) | not then "\($label) files is not an array of unique concrete paths"
+          elif (.creates|strarr) | not then "\($label) creates is not an array of unique concrete paths"
+          elif .kind == "coding" and ((.files|length) + (.creates|length)) == 0 then "\($label) is coding with no files or creates entry"
+          elif .kind == "reasoning" and ((.files|length) + (.creates|length)) > 0 then "\($label) is reasoning with files or creates entries"
+          else empty end;
+      if type != "object" then "the top level is not an object"
+      elif (keys|sort) != ["schema_version","subtasks"] then "top-level keys are not exactly schema_version and subtasks"
+      elif .schema_version != 1 then "schema_version is not 1"
+      elif (.subtasks|type == "array" and length >= 1 and length <= 6) | not then "subtasks is not an array of 1-6 items"
+      elif [.subtasks[] | if type == "object" then .id else null end] != [range(1; (.subtasks|length)+1)] then "subtask ids are not 1..N in order"
+      else first((.subtasks | to_entries[] | .key as $i | .value | subtask_reason($i + 1)),
+                 (if any(.subtasks[]; .kind == "coding") then empty else "no subtask is coding" end))
+      end
+    ' 2>/dev/null)"; then
+        printf '%s\n' "the schema check could not run"
+        return 0
+    fi
+    if [[ -n "$reason" ]]; then
+        printf '%s\n' "$reason"
+        return 0
     fi
 
     # Apply the shared write-scope policy to JSON files and creates entries.
     # This rejects absolute paths, traversal, and protected .git paths while
     # preserving valid root-level filenames.
-    while IFS= read -r scope; do
+    while IFS=$'\t' read -r id scope; do
         [[ -n "$scope" ]] || continue
-        tangle_scope_is_safe_relative_path "$scope" || return 1
-    done < <(printf '%s\n' "$payload" | jq -r '.subtasks[] | .files[], .creates[]')
+        if ! tangle_scope_is_safe_relative_path "$scope"; then
+            printf 'subtask %s has a write scope that is not a safe relative path\n' "$id"
+            return 0
+        fi
+    done < <(printf '%s\n' "$payload" | jq -r '.subtasks[] | .id as $id | (.files[], .creates[]) | "\($id)\t\(.)"')
+}
+
+tangle_decomposition_json_output_usable() {
+    local raw="${1:-}" payload reason
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '%s\n' "Tangle decomposition JSON v1 rejected: jq is not installed" >&2
+        return 1
+    fi
+    if ! payload="$(tangle_decomposition_json_payload "$raw")"; then
+        printf '%s\n' "Tangle decomposition JSON v1 rejected: the output holds no single JSON object" >&2
+        return 1
+    fi
+    reason="$(tangle_decomposition_json_rejection_reason "$payload")"
+    [[ -z "$reason" ]] && return 0
+    printf 'Tangle decomposition JSON v1 rejected: %s\n' "$reason" >&2
+    return 1
 }
 
 tangle_render_json_decomposition_output() {
@@ -2342,7 +2397,16 @@ tangle_materialize_decomposition_output() {
 }
 
 tangle_decomposition_output_usable() {
-    tangle_materialize_decomposition_output "${1:-}" >/dev/null
+    local raw="${1:-}" json_reason
+    tangle_materialize_decomposition_output "$raw" >/dev/null && return 0
+    if json_reason="$(tangle_decomposition_json_output_usable "$raw" 2>&1 >/dev/null)"; then
+        printf '%s\n' "Tangle decomposition rejected: its JSON v1 subtasks did not render to a usable subtask list" >&2
+    elif tangle_decomposition_json_payload "$raw" >/dev/null 2>&1; then
+        printf '%s\n' "$json_reason" >&2
+    else
+        printf '%s\n' "Tangle decomposition rejected: no single JSON v1 object and no usable numbered subtask list" >&2
+    fi
+    return 1
 }
 
 tangle_run_decomposition_fallbacks() {
@@ -3154,13 +3218,10 @@ tangle_validation_signature() {
 }
 
 tangle_worktree_fingerprint() {
-    local repo_root
+    local repo_root helper
     repo_root=$(tangle_resolve_repo_root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || pwd)
-    {
-        git -C "$repo_root" status --porcelain 2>/dev/null || true
-        git -C "$repo_root" diff --stat 2>/dev/null || true
-        git -C "$repo_root" ls-files --others --exclude-standard 2>/dev/null || true
-    } | sha256sum 2>/dev/null | awk '{print $1}'
+    helper="$(dirname -- "${BASH_SOURCE[0]}")/../helpers/tangle-worktree-fingerprint.py"
+    python3 -I "$helper" "$repo_root"
 }
 
 tangle_process_is_active_non_zombie() {
@@ -3179,18 +3240,23 @@ tangle_process_is_active_non_zombie() {
 # own the pids/task_ids arrays and signal traps; provider stall supervision stays
 # in spawn_agent. Completion uses launcher markers, with bounded grace for exited
 # workers and reconciliation of late successful artifacts.
+tangle_subtask_wait_deadline() {
+    local _tangle_max_wait="${OCTOPUS_TANGLE_DEADLINE:-0}"
+    if [[ "$_tangle_max_wait" =~ ^[0-9]+$ && "$_tangle_max_wait" -gt 0 ]]; then
+        printf '%s\n' "$(( $(date +%s) + _tangle_max_wait ))"
+    else
+        printf '0\n'
+    fi
+}
+
 tangle_wait_for_subtasks() {
     local task_group="$1"
+    local _deadline="${2:-}"
     local i
     local _done_dir="${WORKSPACE_DIR:-${HOME}/.claude-octopus}/.octo/agents"
-    local _tangle_max_wait="${OCTOPUS_TANGLE_DEADLINE:-0}"
-    [[ "$_tangle_max_wait" =~ ^[0-9]+$ ]] || _tangle_max_wait=0
+    [[ -n "$_deadline" ]] || _deadline=$(tangle_subtask_wait_deadline)
     local _missing_marker_grace="${OCTOPUS_TANGLE_MISSING_MARKER_GRACE:-180}"
     [[ "$_missing_marker_grace" =~ ^[0-9]+$ ]] || _missing_marker_grace=180
-    local _deadline=0
-    if [[ "$_tangle_max_wait" -gt 0 ]]; then
-        _deadline=$(( $(date +%s) + _tangle_max_wait ))
-    fi
     local completed=0
     local _terminal_task_ids=""
     local _missing_marker_since=()
@@ -3205,7 +3271,7 @@ tangle_wait_for_subtasks() {
                 ((completed++)) || true
             else
                 local _worker_pid="${pids[$i]:-}"
-                if [[ "$_tangle_max_wait" -gt 0 ]] && (( $(date +%s) > _deadline )); then
+                if [[ "$_deadline" -gt 0 ]] && (( $(date +%s) > _deadline )); then
                     log WARN "Thread ${task_ids[$i]} deadline exceeded — killing and marking timeout"
                     if [[ -n "$_worker_pid" ]] && tangle_process_is_active_non_zombie "$_worker_pid"; then
                         # Resolve ownership from the PID ledger before signaling.
@@ -3355,7 +3421,7 @@ octopus_tangle_cancel_active() {
     local -a cancel_agents=("${OCTOPUS_ACTIVE_TANGLE_AGENTS[@]+"${OCTOPUS_ACTIVE_TANGLE_AGENTS[@]}"}")
     local -a cancel_tasks=("${OCTOPUS_ACTIVE_TANGLE_TASK_IDS[@]+"${OCTOPUS_ACTIVE_TANGLE_TASK_IDS[@]}"}")
     local -a cancel_identities=()
-    local ledger_pid ledger_agent ledger_task ledger_identity idx found found_idx verified_rows
+    local ledger_pid ledger_agent ledger_task ledger_identity idx found_idx verified_rows
     for idx in "${!cancel_tasks[@]}"; do cancel_identities[$idx]=""; done
 
     # The ledger closes the race between spawn_agent's append and the caller's
@@ -3372,22 +3438,20 @@ octopus_tangle_cancel_active() {
         while IFS=: read -r ledger_pid ledger_agent ledger_task ledger_identity; do
             [[ -z "$ledger_identity" ]] || ledger_agent="$(octopus_pid_agent_name "$ledger_agent")"
             [[ "$ledger_task" == "tangle-${task_group}-"* ]] || continue
-            found=false
             found_idx=""
             for idx in "${!cancel_tasks[@]}"; do
-                if [[ "${cancel_tasks[$idx]:-}" == "$ledger_task" ]]; then
-                    found=true
-                    found_idx="$idx"
-                    break
-                fi
+                [[ "${cancel_tasks[$idx]:-}" == "$ledger_task" ]] || continue
+                [[ -z "${cancel_pids[$idx]:-}" || "${cancel_pids[$idx]}" == "$ledger_pid" ]] || continue
+                found_idx="$idx"
+                break
             done
-            if [[ "$found" == "true" ]]; then
-                [[ -n "${cancel_pids[$found_idx]:-}" ]] || cancel_pids[$found_idx]="$ledger_pid"
-                [[ -n "${cancel_agents[$found_idx]:-}" ]] || cancel_agents[$found_idx]="$ledger_agent"
-                if [[ "${cancel_pids[$found_idx]:-}" == "$ledger_pid" ]]; then
-                    cancel_identities[$found_idx]="$ledger_identity"
-                fi
+            if [[ -n "$found_idx" ]]; then
+                cancel_pids[$found_idx]="$ledger_pid"
+                cancel_agents[$found_idx]="$ledger_agent"
+                cancel_identities[$found_idx]="$ledger_identity"
             else
+                # A replacement can register under the same task before its
+                # PID has replaced the previous attempt in the active slot.
                 cancel_pids+=("$ledger_pid")
                 cancel_agents+=("$ledger_agent")
                 cancel_tasks+=("$ledger_task")
@@ -4263,28 +4327,21 @@ tangle_correction_identity_message() {
 
 # Apply verified normal findings within the correction budget. Track worktree
 # progress and completion separately so progress reporting cannot delay reaping.
-tangle_apply_review_corrections() {
+tangle_run_review_correction() {
     local resolved_prompt="$1"
     local context_file="$2"
-    local findings_file="$3"
+    local normal_findings="$3"
     local round_num="$4"
-    local correction_agent="${5:-codex}"
-    local correction_strategy="${6:-delta}"
-    local correction_file="${RESULTS_DIR:-${HOME}/.claude-octopus/results}/tangle-review-corrections-${round_num}-$(date +%s).md"
-    local rc_file="${correction_file}.rc"
-    local normal_findings strategy_text before_fp after_fp last_fp last_size last_progress now
+    local correction_agent="$5"
+    local correction_strategy="$6"
+    local correction_file="${RESULTS_DIR:-${HOME}/.claude-octopus/results}/tangle-review-corrections-${round_num}-${correction_agent//[^A-Za-z0-9._-]/_}-$(date +%s).md"
+    local rc_file
+    local strategy_text before_fp after_fp last_fp last_size last_progress now
 
     TANGLE_CORRECTION_FILE="$correction_file"
     TANGLE_CORRECTION_STATUS="unknown"
     TANGLE_CORRECTION_CHANGED="0"
     TANGLE_CORRECTION_CONTAMINATION=""
-
-    normal_findings=$(tangle_normal_findings_summary "$findings_file")
-    if [[ -z "$normal_findings" ]]; then
-        log INFO "No normal findings to correct in $findings_file"
-        TANGLE_CORRECTION_STATUS="no-findings"
-        return 0
-    fi
 
     strategy_text=$(tangle_correction_strategy_prompt "$correction_strategy")
     local correction_prompt="You are in Octopus tangle correction round ${round_num}.
@@ -4315,12 +4372,16 @@ Blocking findings to fix:
 ${normal_findings}
 "
 
-    before_fp=$(tangle_worktree_fingerprint)
+    before_fp=$(tangle_worktree_fingerprint) || before_fp=""
     last_fp="$before_fp"
     last_size=0
     last_progress=$(date +%s)
     : > "$correction_file"
-    rm -f "$rc_file" 2>/dev/null || true
+    if ! rc_file=$(mktemp "${correction_file}.rc.XXXXXX"); then
+        TANGLE_CORRECTION_STATUS="interrupted-partial"
+        log ERROR "Correction round ${round_num}: could not create the completion record"
+        return 1
+    fi
 
     local stall_window="${OCTOPUS_TANGLE_CORRECTION_STALL_WINDOW:-1800}"
     local poll_secs="${OCTOPUS_TANGLE_CORRECTION_POLL_SECS:-30}"
@@ -4333,26 +4394,27 @@ ${normal_findings}
     [[ -n "$correction_model" ]] || correction_model="unresolved"
     log INFO "$(tangle_correction_identity_message "$round_num" "$correction_strategy" "$stall_window" "$correction_agent" "$correction_model")"
     (
-        OCTOPUS_UNBOUNDED_EXECUTION_SUPERVISED="tangle-correction-stall-watchdog" run_agent_sync "$correction_agent" "$correction_prompt" 0 "implementer" "tangle" > "$correction_file" 2>&1
-        echo "$?" > "$rc_file"
+        local attempt_rc=0
+        OCTOPUS_UNBOUNDED_EXECUTION_SUPERVISED="tangle-correction-stall-watchdog" run_agent_sync "$correction_agent" "$correction_prompt" 0 "implementer" "tangle" > "$correction_file" 2>&1 || attempt_rc=$?
+        printf '%s\n' "$attempt_rc" > "$rc_file"
     ) &
     local correction_pid=$!
     local stalled="false"
     local next_probe=$((last_progress + poll_secs))
 
     while true; do
-        [[ -f "$rc_file" ]] && break
+        [[ -s "$rc_file" ]] && break
         if ! tangle_process_is_active_non_zombie "$correction_pid"; then
             break
         fi
         sleep 1
-        [[ -f "$rc_file" ]] && break
+        [[ -s "$rc_file" ]] && break
         tangle_process_is_active_non_zombie "$correction_pid" || break
         now=$(date +%s)
         [[ "$now" -ge "$next_probe" || ( "$stall_window" -gt 0 && $((now - last_progress)) -ge "$stall_window" ) ]] || continue
         next_probe=$((now + poll_secs))
         local current_fp current_size
-        current_fp=$(tangle_worktree_fingerprint)
+        current_fp=$(tangle_worktree_fingerprint) || current_fp="$last_fp"
         current_size=$(stat -c '%s' "$correction_file" 2>/dev/null || stat -f '%z' "$correction_file" 2>/dev/null || echo 0)
         if [[ "$current_fp" != "$last_fp" || "$current_size" != "$last_size" ]]; then
             last_fp="$current_fp"
@@ -4362,7 +4424,7 @@ ${normal_findings}
         fi
         now=$(date +%s)
         if [[ "$stall_window" -gt 0 && $((now - last_progress)) -ge "$stall_window" ]]; then
-            [[ -f "$rc_file" ]] && break
+            [[ -s "$rc_file" ]] && break
             tangle_process_is_active_non_zombie "$correction_pid" || break
             stalled="true"
             log WARN "Correction round ${round_num}: no observable progress for ${stall_window}s — stopping agent and preserving partial writes"
@@ -4375,13 +4437,22 @@ ${normal_findings}
         fi
     done
 
-    wait "$correction_pid" 2>/dev/null || true
-    local correction_rc="1"
-    [[ -f "$rc_file" ]] && correction_rc=$(cat "$rc_file" 2>/dev/null || echo 1)
+    local correction_rc="unconfirmed"
+    # A reaped wrapper without a valid completion record cannot establish
+    # that its provider stopped writing to the worktree.
+    if wait "$correction_pid" 2>/dev/null; then
+        local recorded_rc
+        if recorded_rc=$(cat "$rc_file" 2>/dev/null) &&
+           [[ "$recorded_rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] &&
+           [[ "$recorded_rc" -le 255 ]]; then
+            correction_rc="$recorded_rc"
+        fi
+    fi
     rm -f "$rc_file" 2>/dev/null || true
 
-    after_fp=$(tangle_worktree_fingerprint)
-    if [[ "$after_fp" != "$before_fp" ]]; then
+    after_fp=$(tangle_worktree_fingerprint) || after_fp=""
+    # An unreadable snapshot cannot prove it's safe to retry on this worktree.
+    if [[ -z "$before_fp" || -z "$after_fp" || "$after_fp" != "$before_fp" ]]; then
         TANGLE_CORRECTION_CHANGED="1"
     fi
     TANGLE_CORRECTION_CONTAMINATION=$(tangle_scope_contamination_summary)
@@ -4408,7 +4479,8 @@ ${normal_findings}
         return 0
     fi
 
-    if [[ "$correction_rc" == "130" || "$correction_rc" == "137" || "$correction_rc" == "143" ]]; then
+    if [[ "$correction_rc" == "unconfirmed" || "$correction_rc" == "130" ||
+          "$correction_rc" == "137" || "$correction_rc" == "143" ]]; then
         TANGLE_CORRECTION_STATUS="interrupted-partial"
         {
             echo ""
@@ -4437,6 +4509,40 @@ ${normal_findings}
         echo "# Completed: $(date)"
     } >> "$correction_file"
     log WARN "Correction round ${round_num} failed with no observable worktree change: $correction_file"
+    return 1
+}
+
+tangle_apply_review_corrections() {
+    local findings_file="$3" round_num="$4" routed_agent="${5:-codex}"
+    local normal_findings candidate correction_rc
+
+    TANGLE_CORRECTION_FILE=""
+    TANGLE_CORRECTION_CHANGED="0"
+    TANGLE_CORRECTION_CONTAMINATION=""
+
+    normal_findings=$(tangle_normal_findings_summary "$findings_file")
+    if [[ -z "$normal_findings" ]]; then
+        log INFO "No normal findings to correct in $findings_file"
+        TANGLE_CORRECTION_STATUS="no-findings"
+        return 0
+    fi
+
+    while IFS= read -r candidate; do
+        tangle_subtask_agent_dispatchable "$candidate" || continue
+        if [[ "$candidate" != "$routed_agent" ]]; then
+            log WARN "Correction round ${round_num}: dispatching to $candidate instead of $routed_agent"
+        fi
+        correction_rc=0
+        tangle_run_review_correction "$1" "$2" "$normal_findings" "$round_num" "$candidate" "${6:-delta}" || correction_rc=$?
+        if [[ "$TANGLE_CORRECTION_STATUS" == "failed-no-progress" ]] && ! tangle_subtask_agent_dispatchable "$candidate"; then
+            log WARN "Correction round ${round_num}: $candidate became unavailable without changing the worktree; trying the next provider"
+            continue
+        fi
+        return "$correction_rc"
+    done < <(tangle_subtask_fallback_agents "$routed_agent")
+
+    TANGLE_CORRECTION_STATUS="provider-unavailable"
+    log ERROR "Correction round ${round_num}: no allowed, available provider for $routed_agent"
     return 1
 }
 
@@ -4860,6 +4966,40 @@ tangle_rollback_run_worktree() {
     return "$rollback_rc"
 }
 
+# A provider outside OCTO_ALLOWED_PROVIDERS is as unusable for a Tangle
+# subtask as a missing binary: spawn_agent refuses it, and one refused
+# subtask aborts the whole run after design review and decomposition.
+tangle_subtask_agent_allowed() {
+    declare -f octo_provider_allowed >/dev/null 2>&1 || return 0
+    octo_provider_allowed "${1:-}"
+}
+
+# Resolve the provider for one subtask kind (coding|reasoning), falling back
+# to codex, then claude-sonnet. [REASONING] also falls back when its binary is
+# missing: without that, users without agy get an unconditional exit 127 on
+# every REASONING subtask even though the provider health check already
+# flagged agy as absent. claude-sonnet is a type resolved by get_agent_command,
+# not a bare executable. Keep it as the last resort when the allowlist permits it.
+tangle_route_subtask_agent() {
+    local kind="${1:-coding}" agent="${2:-}"
+    if [[ "$kind" == "reasoning" ]] && ! command -v "$agent" >/dev/null 2>&1; then
+        agent=""
+    fi
+    if [[ -n "$agent" ]] && tangle_subtask_agent_allowed "$agent"; then
+        printf '%s\n' "$agent"
+        return 0
+    fi
+    if command -v codex >/dev/null 2>&1 && tangle_subtask_agent_allowed codex; then
+        printf '%s\n' "codex"
+        return 0
+    fi
+    if tangle_subtask_agent_allowed claude-sonnet; then
+        printf '%s\n' "claude-sonnet"
+        return 0
+    fi
+    return 1
+}
+
 tangle_prepare_run_worktree() {
     local task_group="$1"
     local source_root source_commit runtime_root run_parent
@@ -4905,9 +5045,152 @@ tangle_prepare_run_worktree() {
     log INFO "Tangle run branch: $TANGLE_RUN_BRANCH (base $TANGLE_RUN_SOURCE_COMMIT)"
 }
 
+tangle_subtask_provider() {
+    local agent="$1"
+    octo_agent_spec_provider "$agent" 2>/dev/null || printf '%s\n' "${agent%%[-:]*}"
+}
+
+tangle_subtask_agent_dispatchable() {
+    local agent="${1:-}" provider quota_provider
+    [[ -n "$agent" ]] || return 1
+    provider="$(tangle_subtask_provider "$agent")"
+    if declare -f is_provider_available >/dev/null 2>&1 && ! is_provider_available "$provider"; then
+        return 1
+    fi
+    quota_provider="$(octo_provider_canonical "$provider" 2>/dev/null || printf '%s' "$provider")"
+    if declare -f octo_quota_is_dead >/dev/null 2>&1 && octo_quota_is_dead "$quota_provider"; then
+        return 1
+    fi
+    return 0
+}
+
+tangle_subtask_fallback_agents() {
+    local agent="${1:-}" candidate provider seen="|"
+    for candidate in "$agent" codex claude-sonnet; do
+        [[ -n "$candidate" ]] || continue
+        provider="$(tangle_subtask_provider "$candidate")"
+        [[ "$seen" == *"|$provider|"* ]] && continue
+        seen+="$provider|"
+        tangle_subtask_agent_allowed "$candidate" || continue
+        if [[ "$provider" == codex ]] && ! command -v codex >/dev/null 2>&1; then
+            continue
+        fi
+        printf '%s\n' "$candidate"
+    done
+}
+
+tangle_spawn_subtask() {
+    local agent="$1" prompt="$2" task_id="$3" role="$4" pane_title="$5" active_idx="$6"
+    local recovery="${7:-0}" tried="${8:-|}" deadline="${9:-0}"
+    local candidate provider pid spawn_status attempt=0 contract_task_id
+    TANGLE_SPAWNED_PID=""
+    while IFS= read -r candidate; do
+        provider="$(tangle_subtask_provider "$candidate")"
+        [[ "$tried" != *"|$provider|"* ]] || continue
+        if ! tangle_subtask_agent_dispatchable "$candidate"; then
+            log WARN "Tangle task $task_id: $candidate is unavailable (circuit open or quota exhausted); trying the next provider"
+            continue
+        fi
+        [[ "$candidate" == "$agent" ]] || log WARN "Tangle task $task_id: dispatching to $candidate instead of $agent"
+        OCTOPUS_ACTIVE_TANGLE_AGENTS[$active_idx]="$candidate"
+        ((attempt += 1))
+        # Keep completion markers and PID tracking on the logical task.
+        # Each retry needs a new contract seat after the prior seat terminates.
+        contract_task_id="$task_id"
+        if (( recovery > 0 )); then
+            contract_task_id="${task_id}:recovery-$recovery-attempt-$attempt"
+        elif (( attempt > 1 )); then
+            contract_task_id="${task_id}:attempt-$attempt"
+        fi
+        spawn_status=0
+        if [[ "$TMUX_MODE" == "true" ]]; then
+            pid=$(spawn_agent_async "$candidate" "$prompt" "$task_id" "$role" tangle "$pane_title" "$contract_task_id" "$deadline" </dev/null) || spawn_status=$?
+        else
+            pid=$(spawn_agent_capture_pid "$candidate" "$prompt" "$task_id" "$role" tangle false "$contract_task_id" "$deadline" </dev/null) || spawn_status=$?
+        fi
+        if [[ "$spawn_status" -eq 0 && "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            TANGLE_SPAWNED_PID="$pid"
+            return 0
+        fi
+        # A failed PID handoff can leave a worker running even if the circuit opens.
+        [[ "$spawn_status" -eq 75 && -z "$pid" ]] || return 1
+        log WARN "Tangle task $task_id: $candidate refused dispatch before launch; trying the next provider"
+    done < <(tangle_subtask_fallback_agents "$agent")
+    # No candidate launched. Other failures leave the PID handoff uncertain.
+    return 75
+}
+
+tangle_rerun_dead_provider_subtasks() {
+    local task_group="$1" deadline="$2"
+    local done_dir="${WORKSPACE_DIR:-${HOME}/.claude-octopus}/.octo/agents"
+    local results_dir="${RESULTS_DIR:-${HOME}/.claude-octopus/results}"
+    local i ran_on next candidate provider result prompt rerun task_id spawn_status
+    local -a tried_providers=() recoveries=() attempt_results=()
+    while :; do
+        rerun=false
+        for i in "${!task_ids[@]}"; do
+            task_id="${task_ids[$i]}"
+            # Provider health is shared across tasks. Require the trusted
+            # terminal marker and result from this specific attempt.
+            [[ "$(cat "$done_dir/$task_id.done" 2>/dev/null || true)" == 75 ]] || continue
+            ran_on="${OCTOPUS_ACTIVE_TANGLE_AGENTS[$i]:-}"
+            [[ -n "$ran_on" ]] || continue
+            # The launcher can normalize a legacy executor's name. Previous
+            # attempts have been archived, so require one result for this task.
+            attempt_results=("$results_dir"/*-"$task_id".md)
+            [[ ${#attempt_results[@]} -eq 1 && -f "${attempt_results[0]}" ]] || continue
+            result="${attempt_results[0]}"
+            [[ "$(octo_result_launcher_status "$result" || true)" == "## Status: FAILED - QUOTA OR AUTH ERROR (exit code: 75)" ]] || continue
+            tangle_subtask_agent_dispatchable "$ran_on" && continue
+            provider="$(tangle_subtask_provider "$ran_on")"
+            tried_providers[$i]="${tried_providers[$i]:-|}${provider}|"
+            next=""
+            while IFS= read -r candidate; do
+                provider="$(tangle_subtask_provider "$candidate")"
+                [[ "${tried_providers[$i]}" == *"|$provider|"* ]] && continue
+                tangle_subtask_agent_dispatchable "$candidate" || continue
+                next="$candidate"
+                break
+            done < <(tangle_subtask_fallback_agents "${subtask_agents[$i]}")
+            [[ -n "$next" ]] || continue
+            # Recovery shares Step 2's original wait budget.
+            if [[ "$deadline" -gt 0 ]] && (( $(date +%s) >= deadline )); then
+                break
+            fi
+            log WARN "Tangle task $task_id: $ran_on became unavailable while it ran; rerunning it on $next"
+            mv "$result" "${result}.provider-unavailable" || return 1
+            rm -f "$done_dir/$task_id.done" || return 1
+            recoveries[$i]=$(( ${recoveries[$i]:-0} + 1 ))
+            prompt="A previous attempt at this subtask stopped when its provider (${ran_on}) became unavailable. Any edits it made are still in the worktree: review them and finish the subtask from there instead of starting over."$'\n\n'"${subtask_prompts[$i]}"
+            spawn_status=0
+            # A replacement can read the shared worktree without receiving
+            # the previous provider's raw output in its prompt.
+            OCTOPUS_TANGLE_REUSE_CHECKPOINT=false tangle_spawn_subtask "$next" "$prompt" "$task_id" "${subtask_roles[$i]}" \
+                "${subtask_pane_titles[$i]}" "$i" "${recoveries[$i]}" "${tried_providers[$i]}" "$deadline" ||
+                spawn_status=$?
+            if [[ "$spawn_status" -eq 75 ]]; then
+                # Definite prelaunch exhaustion leaves the original failure authoritative.
+                mv "${result}.provider-unavailable" "$result" || return 1
+                printf '75\n' > "$done_dir/$task_id.done" || return 1
+                OCTOPUS_ACTIVE_TANGLE_AGENTS[$i]="$ran_on"
+                continue
+            elif [[ "$spawn_status" -ne 0 ]]; then
+                log ERROR "Failed to rerun Tangle task $task_id"
+                return 1
+            fi
+            pids[$i]="$TANGLE_SPAWNED_PID"
+            OCTOPUS_ACTIVE_TANGLE_PIDS[$i]="$TANGLE_SPAWNED_PID"
+            rerun=true
+        done
+        [[ "$rerun" == true ]] || return 0
+        tangle_wait_for_subtasks "$task_group" "$deadline" || return 1
+    done
+}
+
 tangle_develop() {
     local prompt="$1"
     local grasp_file="${2:-}"
+    local grasp_results_root="${3:-}"
     local task_group original_project_root original_pwd resolved_grasp_file resolved_plan_file rc
 
     # Dry runs retain their historical side-effect-free behavior and do not
@@ -4930,7 +5213,7 @@ tangle_develop() {
     # repo-contained untracked input can be safely read and injected into the
     # isolated run without admitting any unrelated dirty path.
     if tangle_run_worktree_enabled; then
-        if [[ -n "$grasp_file" ]]; then
+        if [[ -n "$grasp_file" && -z "$grasp_results_root" ]]; then
             resolved_grasp_file=$(tangle_resolve_context_file_path "$grasp_file" "$original_pwd" 2>/dev/null) \
                 || resolved_grasp_file="$grasp_file"
         fi
@@ -4948,7 +5231,7 @@ tangle_develop() {
     fi
 
     if ! tangle_run_worktree_enabled; then
-        _tangle_develop_in_workspace "$prompt" "$grasp_file"
+        _tangle_develop_in_workspace "$prompt" "$grasp_file" "" "" "$grasp_results_root"
         return $?
     fi
 
@@ -4973,7 +5256,7 @@ tangle_develop() {
         return 1
     }
 
-    _tangle_develop_in_workspace "$prompt" "$resolved_grasp_file" "$task_group" "$resolved_plan_file" || rc=$?
+    _tangle_develop_in_workspace "$prompt" "$resolved_grasp_file" "$task_group" "$resolved_plan_file" "$grasp_results_root" || rc=$?
 
     cd "$original_pwd" 2>/dev/null || true
     PROJECT_ROOT="$original_project_root"
@@ -4992,6 +5275,7 @@ _tangle_develop_in_workspace() {
     local grasp_file="${2:-}"
     local task_group="${3:-$(date +%s)}"
     local pre_resolved_plan_file="${4:-}"
+    local grasp_results_root="${5:-}"
 
     echo ""
     octopus_phase_banner "DEVELOP (Phase 3/4)" "Implementation" "$MAGENTA"
@@ -5006,7 +5290,7 @@ _tangle_develop_in_workspace() {
     fi
 
     if [[ -n "${FEATURE_TASK_CONTRACT:-}" && "${OCTOPUS_FEATURE_WAVE_ACTIVE:-false}" != true ]]; then
-        feature_tasks_tangle_execute "$prompt" "$grasp_file" "$task_group" "$pre_resolved_plan_file"
+        feature_tasks_tangle_execute "$prompt" "$grasp_file" "$task_group" "$pre_resolved_plan_file" "$grasp_results_root"
         return $?
     fi
 
@@ -5077,13 +5361,6 @@ _tangle_develop_in_workspace() {
         tmux_init
     fi
 
-    # Load problem definition if available
-    local context=""
-    if [[ -n "$grasp_file" && -f "$grasp_file" ]]; then
-        context="Problem Definition:\n$(<"$grasp_file")\n\n"
-        log INFO "Using grasp context from: $grasp_file"
-    fi
-
     # Resolve a referenced Markdown plan file before both design review and
     # decomposition. Claude-based reviewers cannot read files outside the active
     # worktree unless the content is injected into the prompt.
@@ -5096,28 +5373,88 @@ _tangle_develop_in_workspace() {
     elif [[ -n "$raw_file_ref" ]]; then
         file_ref=$(tangle_resolve_context_file_path "$raw_file_ref" "$PWD" 2>/dev/null) || true
     fi
-    if [[ -n "$file_ref" && -f "$file_ref" ]]; then
+    local plan_input="$file_ref" plan_snapshot="" reviewed_plan_digest=""
+    local gate_plan="${file_ref:-$grasp_file}" allow_external=false approved_root=""
+    # Only Embrace supplies the results root for its generated or checkpointed Grasp file.
+    if [[ -n "$grasp_results_root" && -n "${FEATURE_POLICY_SNAPSHOT:-}" ]]; then
+        local grasp_name="${grasp_file##*/}"
+        if [[ "$grasp_results_root" != /* || "$grasp_file" != "${grasp_results_root%/}/$grasp_name" ||
+              "$grasp_name" != grasp-consensus-?*.md ]]; then
+            feature_workflow_warning "Grasp consensus cannot be read inside ${grasp_results_root}; deferring implementation"
+            return 1
+        fi
+        [[ -n "$file_ref" ]] || approved_root="$grasp_results_root"
+    fi
+    if [[ -n "$file_ref" && -n "${FEATURE_POLICY_SNAPSHOT:-}" ]]; then
+        local root_prefix="${FEATURE_SOURCE_ROOT%/}/"
+        if [[ "$file_ref" != "$root_prefix"* ]]; then
+            if [[ "$raw_file_ref" == "$root_prefix"* || ( "$raw_file_ref" != /* && "$raw_file_ref" != \~/* ) ]]; then
+                feature_workflow_warning 'plan reference resolves outside the project root'
+                return 1
+            fi
+            allow_external=true
+        fi
+    fi
+    if [[ -n "${FEATURE_POLICY_SNAPSHOT:-}" && ( -n "$file_ref" || -n "$approved_root" || ( -n "$grasp_file" && -f "$grasp_file" ) ) ]]; then
+        # Build the prompt and its identity from one confined read. The gate
+        # rejects a different version even when policy findings are advisory.
+        plan_snapshot=$(mktemp "${FEATURE_RUNTIME_DIR}/review-plan.XXXXXX") || return 1
+        if ! feature_workflow_snapshot_plan "$gate_plan" "$allow_external" "$approved_root" > "$plan_snapshot" \
+            || ! reviewed_plan_digest=$(tangle_file_digest "$plan_snapshot") \
+            || [[ -z "$reviewed_plan_digest" ]]; then
+            rm -f "$plan_snapshot"
+            return 1
+        fi
+        plan_input="$plan_snapshot"
+    fi
+
+    local context="" reviewed_plan_block=""
+    if [[ -n "$file_ref" && -n "$grasp_results_root" && -n "${FEATURE_POLICY_SNAPSHOT:-}" ]]; then
+        local grasp_content
+        grasp_content="$(feature_workflow_snapshot_plan "$grasp_file" false "$grasp_results_root")" || {
+            rm -f "$plan_snapshot"
+            return 1
+        }
+        context="Problem Definition:\\n${grasp_content}\\n\\n"
+    elif [[ -n "$grasp_file" && -f "$grasp_file" && ( -n "$file_ref" || -z "$plan_snapshot" ) ]]; then
+        context="Problem Definition:\n$(<"$grasp_file")\n\n"
+        log INFO "Using grasp context from: $grasp_file"
+    fi
+    if [[ -n "$plan_input" && -f "$plan_input" ]]; then
         local max_plan_bytes="${OCTOPUS_PLAN_INJECT_MAX_BYTES:-40000}"
         [[ "$max_plan_bytes" =~ ^[0-9]+$ ]] || max_plan_bytes=40000
         local file_size
-        file_size=$(wc -c < "$file_ref" 2>/dev/null || echo 0)
+        file_size=$(wc -c < "$plan_input" 2>/dev/null || echo 0)
         local file_content
-        if [[ "$file_size" -gt "$max_plan_bytes" ]]; then
-            file_content="$(head -c "$max_plan_bytes" "$file_ref" 2>/dev/null)"
+        # Keep the grasp fallback intact. The injection limit is for explicit plans.
+        if [[ -n "$file_ref" && "$file_size" -gt "$max_plan_bytes" ]]; then
+            if [[ "$allow_external" == true ]]; then
+                rm -f "$plan_snapshot"
+                feature_workflow_warning 'external plan exceeds the design review input limit'
+                return 1
+            fi
+            file_content="$(head -c "$max_plan_bytes" "$plan_input" 2>/dev/null)"
             file_content="${file_content}
 
 [... truncated from ${file_size} bytes to ${max_plan_bytes} bytes ...]"
         else
-            file_content=$(<"$file_ref")
+            file_content=$(<"$plan_input")
         fi
-        local plan_block="--- PLAN: ${file_ref} ---
+        local plan_block="--- PLAN: ${gate_plan} ---
 ${file_content}
 --- END PLAN ---"
+        if [[ -n "$reviewed_plan_digest" ]]; then
+            plan_block="Plan SHA256: ${reviewed_plan_digest}
+${plan_block}"
+            reviewed_plan_block="$plan_block"
+        fi
         local trimmed_prompt="$prompt"
         trimmed_prompt="${trimmed_prompt#"${trimmed_prompt%%[![:space:]]*}"}"
         trimmed_prompt="${trimmed_prompt%"${trimmed_prompt##*[![:space:]]}"}"
 
-        if [[ "$trimmed_prompt" == "$raw_file_ref" || "$trimmed_prompt" == "$file_ref" ]]; then
+        if [[ -z "$file_ref" ]]; then
+            context="$plan_block"
+        elif [[ "$trimmed_prompt" == "$raw_file_ref" || "$trimmed_prompt" == "$file_ref" ]]; then
             resolved_prompt="Implement the code changes described in the following plan. Do NOT modify the plan file itself (${file_ref}).
 
 ${plan_block}"
@@ -5128,16 +5465,35 @@ The following referenced plan file has been resolved. Use it as implementation c
 
 ${plan_block}"
         fi
-        log INFO "Resolved file reference: ${file_ref} - injecting content into workflow prompt"
+        log INFO "Resolved file reference: ${gate_plan} - injecting content into workflow review"
     fi
+    [[ -z "$plan_snapshot" ]] || rm -f "$plan_snapshot"
 
     # v8.18.0: Pre-work design review ceremony. Use resolved_prompt so reviewers
     # receive plan content instead of an unreadable cross-workspace file path.
-    local design_review_synthesis=""
-    design_review_ceremony "$resolved_prompt" "$context" design_review_synthesis
-    if declare -F feature_workflow_policy_response >/dev/null 2>&1; then
-        feature_workflow_policy_response "$design_review_synthesis" || true
-        feature_workflow_gate develop "" "${file_ref:-$grasp_file}" || return 1
+    local design_review_synthesis="" review_policy=""
+    if [[ -n "$reviewed_plan_block" ]]; then
+        review_policy="$(feature_workflow_policy_passages)" || review_policy=""
+    fi
+    if [[ -n "$review_policy" ]]; then
+        review_policy+=$'\n\n'"$reviewed_plan_block"
+        if declare -F sanitize_external_content >/dev/null 2>&1; then
+            review_policy="$(sanitize_external_content "$review_policy" feature-policy)"
+        fi
+    fi
+    local design_review_rc=0
+    design_review_ceremony "$resolved_prompt" "$context" design_review_synthesis "$review_policy" || design_review_rc=$?
+    if [[ -n "$reviewed_plan_digest" && "$design_review_rc" -ne 0 ]]; then
+        feature_workflow_warning 'design review failed; deferring implementation'
+        return 1
+    fi
+    if [[ "$allow_external" == true && ( -z "$review_policy" || -z "$design_review_synthesis" ) ]]; then
+        feature_workflow_warning 'external plan requires a completed design review'
+        return 1
+    fi
+    if declare -F feature_workflow_gate >/dev/null 2>&1; then
+        feature_workflow_gate develop "" "$gate_plan" \
+            "$reviewed_plan_digest" "$design_review_synthesis" "$approved_root" || return 1
     fi
 
     # Step 1: Decompose into validated subtasks
@@ -5361,17 +5717,14 @@ $(tangle_decomposition_json_contract_guidance)"
         feature_tasks_revalidate_active_wave || return 1
     fi
 
-    # Coding providers must run behind a parent-owned filesystem boundary.
-    export OCTOPUS_TANGLE_EXECUTION_BOUNDARY=true
-    export OCTOPUS_TANGLE_WORKTREE="$PROJECT_ROOT"
-    export OCTOPUS_TANGLE_RESULTS_DIR="$RESULTS_DIR"
-
     # Step 2: Parallel execution with progress tracking
     log INFO "Step 2: Parallel execution..."
     local subtask_num=0
     local pids=()
     local task_ids=()
+    local subtask_agents=() subtask_prompts=() subtask_roles=() subtask_pane_titles=()
     local subtask_lines=()
+    local has_reasoning_subtask=false
 
     # Materialize parseable lines before dispatching providers. spawn helpers and
     # external CLIs may read stdin; if the dispatch loop itself reads from a
@@ -5381,6 +5734,9 @@ $(tangle_decomposition_json_contract_guidance)"
         [[ -z "$line" ]] && continue
         tangle_line_is_numbered_subtask "$line" || continue
         subtask_lines+=("$line")
+        if [[ "$line" == *'[REASONING]'* ]]; then
+            has_reasoning_subtask=true
+        fi
     done <<< "$subtasks"
 
     if [[ ${#subtask_lines[@]} -ne $parseable_subtask_count ]]; then
@@ -5409,20 +5765,21 @@ $(tangle_decomposition_json_contract_guidance)"
         tangle_reasoning_agent=$(octopus_execution_profile_provider "tangle" "reasoning" "researcher" "agy")
     fi
 
-    # [REASONING] falls back through available providers. Without this, users
-    # without agy get an unconditional exit 127 on every REASONING subtask even
-    # though the provider health check already flagged agy as absent.
-    if ! command -v "$tangle_reasoning_agent" >/dev/null 2>&1; then
-        if command -v codex >/dev/null 2>&1; then
-            tangle_reasoning_agent="codex"
-        fi
-        # claude-sonnet is a type resolved by get_agent_command, not a bare
-        # executable — command -v never finds it. Fall back unconditionally
-        # since the claude binary (the host process) is always available.
-        if ! command -v "$tangle_reasoning_agent" >/dev/null 2>&1; then
-            tangle_reasoning_agent="claude-sonnet"
-        fi
+    if ! tangle_coding_agent=$(tangle_route_subtask_agent coding "$tangle_coding_agent"); then
+        log ERROR "No permitted provider available for Tangle coding subtasks"
+        return 1
     fi
+    if [[ "$has_reasoning_subtask" == true ]] && \
+        ! tangle_reasoning_agent=$(tangle_route_subtask_agent reasoning "$tangle_reasoning_agent"); then
+        log ERROR "No permitted provider available for Tangle reasoning subtasks"
+        return 1
+    fi
+
+    # Keep the parent-owned filesystem boundary through both first dispatch
+    # and any recovery or validation retries in this worktree.
+    local -x OCTOPUS_TANGLE_EXECUTION_BOUNDARY=true
+    local -x OCTOPUS_TANGLE_WORKTREE="$PROJECT_ROOT"
+    local -x OCTOPUS_TANGLE_RESULTS_DIR="$RESULTS_DIR"
 
     local tangle_previous_int_trap tangle_previous_term_trap
     tangle_previous_int_trap="$(trap -p INT)"
@@ -5464,33 +5821,23 @@ $(tangle_decomposition_json_contract_guidance)"
         # markers are written for the completion watcher. This also allows
         # configurable CLI-backed coding/reasoning agents without requiring
         # Claude Agent Teams hooks in the host process.
-        if [[ "$TMUX_MODE" == "true" ]]; then
-            # Use async+tmux spawning
-            local pid
-            if ! pid=$(spawn_agent_async "$agent" "$subtask_prompt" "$task_id" "$role" "tangle" "$pane_title" </dev/null); then
-                log ERROR "Failed to spawn Tangle task $task_id"
-                octopus_tangle_cancel_active TERM
-                _octopus_tangle_restore_traps "$tangle_previous_int_trap" "$tangle_previous_term_trap"
-                return 1
-            fi
-            pids+=("$pid")
-        else
-            # Standard spawning
-            local pid
-            if ! pid=$(spawn_agent_capture_pid "$agent" "$subtask_prompt" "$task_id" "$role" "tangle" </dev/null); then
-                log ERROR "Failed to spawn Tangle task $task_id"
-                octopus_tangle_cancel_active TERM
-                _octopus_tangle_restore_traps "$tangle_previous_int_trap" "$tangle_previous_term_trap"
-                return 1
-            fi
-            pids+=("$pid")
+        if ! tangle_spawn_subtask "$agent" "$subtask_prompt" "$task_id" "$role" "$pane_title" "$active_idx"; then
+            log ERROR "Failed to spawn Tangle task $task_id"
+            octopus_tangle_cancel_active TERM
+            _octopus_tangle_restore_traps "$tangle_previous_int_trap" "$tangle_previous_term_trap"
+            return 1
         fi
+        local pid="$TANGLE_SPAWNED_PID"
+        pids+=("$pid")
         OCTOPUS_ACTIVE_TANGLE_PIDS[$active_idx]="$pid"
         task_ids+=("$task_id")
+        subtask_agents+=("$agent")
+        subtask_prompts+=("$subtask_prompt")
+        subtask_roles+=("$role")
+        subtask_pane_titles+=("$pane_title")
         ((subtask_num++)) || true
     done
     fleet_dispatch_end
-    unset OCTOPUS_TANGLE_EXECUTION_BOUNDARY OCTOPUS_TANGLE_WORKTREE OCTOPUS_TANGLE_RESULTS_DIR
 
     # Future-proof fail-closed guard: the current loop increments once per
     # retained line, but this catches any later continue/break/error path before
@@ -5506,7 +5853,10 @@ $(tangle_decomposition_json_contract_guidance)"
 
     local _done_dir="${WORKSPACE_DIR:-${HOME}/.claude-octopus}/.octo/agents"
     local _failed_tasks=()
-    if ! tangle_wait_for_subtasks "$task_group"; then
+    local subtask_deadline
+    subtask_deadline=$(tangle_subtask_wait_deadline)
+    if ! tangle_wait_for_subtasks "$task_group" "$subtask_deadline" ||
+       ! tangle_rerun_dead_provider_subtasks "$task_group" "$subtask_deadline"; then
         octopus_tangle_cancel_active TERM
         _octopus_tangle_restore_traps "$tangle_previous_int_trap" "$tangle_previous_term_trap"
         return 1
@@ -5548,7 +5898,13 @@ $(tangle_decomposition_json_contract_guidance)"
     expected_subtask_ids=$(printf '%s\n' "${task_ids[@]}")
     tangle_validate_results_with_scope_contract "$task_group" "$resolved_prompt" "$worktree_before_file" "$subtasks" "$tangle_start_head" "$tangle_scope_manifest" "$worktree_before_state_file" "$expected_subtask_ids" || validation_rc=$?
 
-    if ! tangle_should_attempt_contextual_review "$validation_rc" "$worktree_before_state_file"; then
+    local contextual_review_rc=0
+    tangle_should_attempt_contextual_review "$validation_rc" "$worktree_before_state_file" || contextual_review_rc=$?
+    if [[ "$contextual_review_rc" -eq 2 ]]; then
+        log ERROR "Tangle validation failed with status ${validation_rc}; unable to snapshot the worktree to check for recoverable progress, stopping before contextual review and corrections"
+        return "$validation_rc"
+    fi
+    if [[ "$contextual_review_rc" -ne 0 ]]; then
         log ERROR "Tangle validation failed with status ${validation_rc}; no recoverable worktree progress detected, stopping before contextual review and corrections"
         return "$validation_rc"
     fi
@@ -5635,21 +5991,27 @@ tangle_validate_results_with_scope_contract() {
             integrity_violations="The parent-owned worktree state snapshot changed before final validation."
         fi
     fi
-    local scope_violations=""
+    local scope_violations="" scope_mode path
+    local -a violation_lines=() adaptive_paths=()
+    scope_mode=$(tangle_write_scope_mode)
     if scope_violations=$(tangle_changed_paths_outside_write_scopes "$subtasks" "$worktree_before_file" "$baseline_head" "$worktree_before_state_file"); then
         while IFS= read -r path; do
             [[ -n "$path" ]] || continue
-            if [[ "$(tangle_write_scope_mode)" == "adaptive" ]] && tangle_adaptive_scope_path_is_safe "$path"; then
-                adaptive_scope_evidence="${adaptive_scope_evidence}${path}"$'\n'
+            if [[ "$scope_mode" == "adaptive" ]] && tangle_adaptive_scope_path_is_safe "$path"; then
+                adaptive_paths+=("$path")
+            elif [[ "$scope_mode" == "adaptive" ]]; then
+                violation_lines+=("Unsafe adaptive scope path: ${path}.")
             else
-                [[ -z "$violations" ]] || violations="${violations}"$'\n'
-                if [[ "$(tangle_write_scope_mode)" == "adaptive" ]]; then
-                    violations="${violations}Unsafe adaptive scope path: ${path}."
-                else
-                    violations="${violations}${path}"
-                fi
+                violation_lines+=("$path")
             fi
         done <<< "$scope_violations"
+        if [[ ${#violation_lines[@]} -gt 0 ]]; then
+            printf -v violations '%s\n' "${violation_lines[@]}"
+            violations="${violations%$'\n'}"
+        fi
+        if [[ ${#adaptive_paths[@]} -gt 0 ]]; then
+            printf -v adaptive_scope_evidence '%s\n' "${adaptive_paths[@]}"
+        fi
     else
         [[ -z "$integrity_violations" ]] || integrity_violations="${integrity_violations}"$'\n'
         integrity_violations="${integrity_violations}Unable to verify final worktree changes against immutable start HEAD."
@@ -5666,7 +6028,6 @@ tangle_validate_results_with_scope_contract() {
         violations="${violations}${integrity_violations}"
     fi
     TANGLE_SCOPE_CONTRACT_VIOLATIONS="$violations"
-    export TANGLE_SCOPE_CONTRACT_VIOLATIONS
     if [[ -n "$violations" ]]; then
         mkdir -p "$(dirname "$validation_file")"
         if [[ -n "$adaptive_scope_evidence" ]]; then
@@ -5703,12 +6064,22 @@ tangle_validate_results_with_scope_contract() {
     return "$base_rc"
 }
 
+tangle_scope_violation_summary() {
+    printf '%s\n' "$1" | awk -v limit=20 '
+        $0 == "" { next }
+        ++count <= limit { summary = summary (count > 1 ? " " : "") $0 }
+        END {
+            if (count > limit) summary = summary " ... and " (count - limit) " more"
+            printf "%s", summary
+        }'
+}
+
 tangle_ensure_scope_contract_finding() {
     local findings_file="$1" violations="${2:-${TANGLE_SCOPE_CONTRACT_VIOLATIONS:-}}"
     [[ -n "$violations" && -n "$findings_file" ]] || return 0
     local first_path detail tmp
     first_path=$(printf '%s\n' "$violations" | sed '/^$/d' | head -n 1)
-    detail="Implementation changed paths outside the authorized Files:/Creates: write scopes; Reads: is context only: $(printf '%s' "$violations" | tr '\n' ' ')"
+    detail="Implementation changed paths outside the authorized Files:/Creates: write scopes; Reads: is context only: $(tangle_scope_violation_summary "$violations")"
     tmp=$(mktemp "${TMPDIR:-/tmp}/octo-scope-findings.XXXXXX") || return 1
     if [[ -f "$findings_file" ]] && jq -e '.findings | type == "array"' "$findings_file" >/dev/null 2>&1; then
         if jq -e '.findings[]? | select(.category == "scope-contract")' "$findings_file" >/dev/null 2>&1; then rm -f "$tmp"; return 0; fi
@@ -5737,7 +6108,7 @@ tangle_should_attempt_contextual_review() {
     type snapshot_tangle_worktree_state >/dev/null 2>&1 || return 1
 
     local worktree_after_state_file=""
-    worktree_after_state_file=$(mktemp "${TMPDIR:-/tmp}/octo-tangle-worktree-state-after.XXXXXX") || return 1
+    worktree_after_state_file=$(mktemp "${TMPDIR:-/tmp}/octo-tangle-worktree-state-after.XXXXXX") || return 2
     snapshot_tangle_worktree_state > "$worktree_after_state_file" 2>/dev/null || true
     if cmp -s "$worktree_before_state_file" "$worktree_after_state_file"; then
         rm -f "$worktree_after_state_file"
@@ -6152,7 +6523,7 @@ build_ink_delivery_context() {
 }
 
 build_ink_fallback_delivery() {
-    local prompt="$1"
+    local context_policy="$1"
     local sonnet_review="$2"
     local compact_context="$3"
 
@@ -6163,7 +6534,7 @@ Automated synthesis unavailable.
 The delivery phase completed local checks, but the synthesis provider did not return a polished final narrative. This fallback is intentionally compact and does not attach raw phase artifacts.
 
 ## Key Deliverables
-- Compact delivery context assembled from phase artifacts.
+- Context policy: ${context_policy}
 - Quality review retained below when available.
 - Full raw artifacts remain available in RESULTS_DIR for manual inspection.
 
@@ -6180,6 +6551,7 @@ EOF
 ink_deliver() {
     local prompt="$1"
     local tangle_results="${2:-}"
+    local audit_mode="${3:-}"
     local task_group
     task_group=$(date +%s)
 
@@ -6212,14 +6584,14 @@ ink_deliver() {
 
     local checks_passed=true
 
-    # Check 1: Results exist
-    if [[ -z "$(ls -A "$RESULTS_DIR"/*.md 2>/dev/null)" ]]; then
+    # A committed audit receives all of its source in the task prompt.
+    if [[ "$audit_mode" != --committed-audit && -z "$(ls -A "$RESULTS_DIR"/*.md 2>/dev/null)" ]]; then
         log ERROR "No results found. Cannot deliver."
         return 1
     fi
 
     # Check 2: No critical failures from tangle phase
-    if [[ -n "$tangle_results" && -f "$tangle_results" ]]; then
+    if [[ "$audit_mode" != --committed-audit && -n "$tangle_results" && -f "$tangle_results" ]]; then
         if grep -q "Quality Gate: FAILED" "$tangle_results" 2>/dev/null; then
             log WARN "Development phase has failed quality gate. Proceeding with caution."
             checks_passed=false
@@ -6232,11 +6604,15 @@ ink_deliver() {
     # Step 2: Synthesize final output
     log INFO "Step 2: Synthesizing final deliverable..."
 
-    local all_results
-    all_results=$(build_ink_delivery_context "$tangle_results")
-    local result_count
-    result_count=$(grep -c '^## Source:' <<< "$all_results" 2>/dev/null || true)
-    result_count="${result_count:-0}"
+    local all_results="" result_count=0 simplification_source="$prompt"
+    local context_policy="committed audit prompt only"
+    if [[ "$audit_mode" != --committed-audit ]]; then
+        all_results=$(build_ink_delivery_context "$tangle_results")
+        simplification_source="$all_results"
+        result_count=$(grep -c '^## Source:' <<< "$all_results" 2>/dev/null || true)
+        result_count="${result_count:-0}"
+        context_policy="bounded excerpts; raw phase artifacts are not embedded on synthesis failure"
+    fi
 
     # Sonnet 5 quality review before synthesis
     log INFO "Step 2a: Sonnet 5 quality review..."
@@ -6315,7 +6691,7 @@ $all_results" "$ink_review_timeout" "code-reviewer" "ink") || {
 Be specific — list files and line numbers. If the code is already clean, say so.
 
 Code to review:
-${all_results}"
+${simplification_source}"
         local simplify_result simplify_status=0
         simplify_result=$(OCTOPUS_UNBOUNDED_EXECUTION_SUPERVISED="ink-review-watchdog" run_agent_sync "claude-sonnet" "$simplify_prompt" 0 "code-reviewer" "ink") || simplify_status=$?
         if [[ "$simplify_status" -eq 78 ]]; then
@@ -6370,11 +6746,11 @@ $all_results"
         fi
         if [[ "$ink_synthesis_status" -ne 0 || ! "$delivery" =~ [^[:space:]] ]]; then
             log WARN "Synthesizer ${synth_agent} returned no usable delivery; using bounded fallback synthesis"
-            delivery=$(build_ink_fallback_delivery "$prompt" "$sonnet_review" "$all_results")
+            delivery=$(build_ink_fallback_delivery "$context_policy" "$sonnet_review" "$all_results")
         fi
     else
         log WARN "No synthesis provider is available or allowed; using fallback delivery synthesis"
-        delivery=$(build_ink_fallback_delivery "$prompt" "$sonnet_review" "$all_results")
+        delivery=$(build_ink_fallback_delivery "$context_policy" "$sonnet_review" "$all_results")
     fi
 
     # Step 3: Generate final document
@@ -6399,7 +6775,7 @@ $delivery
 ## Quality Certification
 - Pre-delivery checks: $([[ "$checks_passed" == "true" ]] && echo "PASSED" || echo "NEEDS REVIEW")
 - Results synthesized: $result_count compact source files
-- Context policy: bounded excerpts; raw phase artifacts are not embedded on synthesis failure
+- Context policy: $context_policy
 - Generated by: Claude Octopus Double Diamond
 - Timestamp: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 EOF
@@ -6484,6 +6860,34 @@ octo_newest_existing_file() {
     [[ -n "$newest" && -f "$newest" ]] && printf '%s\n' "$newest"
 }
 
+embrace_gate_failure_reason() {
+    local capture="$1" line="" hint=""
+    [[ -s "$capture" ]] || return 0
+    # Only the writer's stderr section is eligible for the quota pattern.
+    # A standalone stdout status is validated separately by the capture parser.
+    if declare -F quota_watcher_match_line >/dev/null 2>&1 &&
+       line=$(quota_watcher_match_line <(awk '
+                  NR == 1 { next }
+                  NR == 2 && $0 == "-- terminal stdout status --" { getline; next }
+                  !stderr {
+                      if ($0 != "-- stderr --") exit
+                      stderr = 1
+                      next
+                  }
+                  { print }
+              ' "$capture") /dev/null stream 2>/dev/null ||
+              octo_quota_session_limit_line "$capture" capture 2>/dev/null); then
+        hint=$(octo_quota_reset_hint "$line")
+        if [[ -n "$hint" ]]; then
+            printf 'usage limit reached; try again %s\n' "$hint"
+        else
+            printf '%s\n' 'terminal quota or auth error'
+        fi
+        return 0
+    fi
+    sed -n '1s/^== [^ ]* [^ ]* exited [^:]*: //p' "$capture" 2>/dev/null | cut -c1-240
+}
+
 embrace_debate_gate() {
     local gate="$1"
     local prompt="$2"
@@ -6555,35 +6959,46 @@ Return a concise gate review with:
 
     local codex_view="" agy_view="" claude_view="" synthesis=""
     local codex_status="failed" agy_status="failed" claude_status="failed"
+    local codex_reason="" agy_reason="" claude_reason=""
+    local seat_capture_prefix="${RESULTS_DIR}/embrace-gate-${gate_slug}-${task_group}"
     local successful=0
+    rm -f "${seat_capture_prefix}-codex.stderr.log" "${seat_capture_prefix}-agy.stderr.log" \
+        "${seat_capture_prefix}-claude.stderr.log"
 
-    if codex_view=$(run_agent_sync "codex" "$gate_prompt" 120 "code-reviewer" "embrace-gate" 2>/dev/null); then
+    if codex_view=$(_OCTOPUS_SEAT_STDERR_FILE="${seat_capture_prefix}-codex.stderr.log" \
+        run_agent_sync "codex" "$gate_prompt" 120 "code-reviewer" "embrace-gate" 2>/dev/null); then
         if [[ -n "$codex_view" ]]; then
             codex_status="ok"
             successful=$((successful + 1))
         fi
     fi
+    [[ "$codex_status" == ok ]] || codex_reason=$(embrace_gate_failure_reason "${seat_capture_prefix}-codex.stderr.log")
     # Antigravity (agy) is the Google seat since the Gemini CLI sunset (#524)
     if octo_provider_allowed agy && command -v agy >/dev/null 2>&1; then
-        if agy_view=$(run_agent_sync "agy" "$gate_prompt" 120 "researcher" "embrace-gate" 2>/dev/null); then
+        if agy_view=$(_OCTOPUS_SEAT_STDERR_FILE="${seat_capture_prefix}-agy.stderr.log" \
+            run_agent_sync "agy" "$gate_prompt" 120 "researcher" "embrace-gate" 2>/dev/null); then
             if [[ -n "$agy_view" ]]; then
                 agy_status="ok"
                 successful=$((successful + 1))
             fi
         fi
+        [[ "$agy_status" == ok ]] || agy_reason=$(embrace_gate_failure_reason "${seat_capture_prefix}-agy.stderr.log")
     else
         agy_status="skipped"
     fi
-    if claude_view=$(run_agent_sync "claude-sonnet" "$gate_prompt" 120 "code-reviewer" "embrace-gate" 2>/dev/null); then
+    if claude_view=$(_OCTOPUS_SEAT_STDERR_FILE="${seat_capture_prefix}-claude.stderr.log" \
+        run_agent_sync "claude-sonnet" "$gate_prompt" 120 "code-reviewer" "embrace-gate" 2>/dev/null); then
         if [[ -n "$claude_view" ]]; then
             claude_status="ok"
             successful=$((successful + 1))
         fi
     fi
+    [[ "$claude_status" == ok ]] || claude_reason=$(embrace_gate_failure_reason "${seat_capture_prefix}-claude.stderr.log")
+    local provider_statuses="codex=${codex_status}${codex_reason:+ (${codex_reason})}, agy=${agy_status}${agy_reason:+ (${agy_reason})}, claude=${claude_status}${claude_reason:+ (${claude_reason})}"
 
     if [[ "$successful" -eq 0 ]]; then
-        log ERROR "Embrace debate gate '${gate_slug}' produced no provider output"
-        echo -e "${RED:-}✗${NC:-} Debate gate ${title} produced no provider output"
+        log ERROR "Embrace debate gate '${gate_slug}' produced no provider output: ${provider_statuses}"
+        echo -e "${RED:-}✗${NC:-} Debate gate ${title} produced no provider output: ${provider_statuses}"
         return 1
     fi
 
@@ -6591,16 +7006,16 @@ Return a concise gate review with:
 
 Task: ${prompt}
 Gate style: ${style}
-Provider statuses: codex=${codex_status}, agy=${agy_status}, claude=${claude_status}
+Provider statuses: ${provider_statuses}
 
 Codex:
-${codex_view:-[no output]}
+${codex_view:-[no output${codex_reason:+; failure reason: ${codex_reason}}]}
 
 Antigravity (agy):
-${agy_view:-[no output]}
+${agy_view:-[no output${agy_reason:+; failure reason: ${agy_reason}}]}
 
 Claude:
-${claude_view:-[no output]}
+${claude_view:-[no output${claude_reason:+; failure reason: ${claude_reason}}]}
 
 Return:
 1. Gate verdict
@@ -6621,7 +7036,7 @@ Return:
 **Task:** ${prompt}
 **Style:** ${style}
 **Context Artifact:** ${context_file}
-**Provider Statuses:** codex=${codex_status}, agy=${agy_status}, claude=${claude_status}
+**Provider Statuses:** ${provider_statuses}
 
 ---
 
@@ -6635,15 +7050,15 @@ ${synthesis}
 
 ### Codex (${codex_status})
 
-${codex_view:-No output.}
+${codex_view:-No output.${codex_reason:+ Failure reason: ${codex_reason}}}
 
 ### Antigravity / agy (${agy_status})
 
-${agy_view:-No output.}
+${agy_view:-No output.${agy_reason:+ Failure reason: ${agy_reason}}}
 
 ### Claude (${claude_status})
 
-${claude_view:-No output.}
+${claude_view:-No output.${claude_reason:+ Failure reason: ${claude_reason}}}
 EOF
 
     if declare -f save_session_checkpoint >/dev/null 2>&1; then
@@ -6656,7 +7071,7 @@ EOF
             "Embrace debate gate completed: ${prompt:0:80}" \
             "" \
             "high" \
-            "Provider statuses: codex=${codex_status}, agy=${agy_status}, claude=${claude_status}" \
+            "Provider statuses: ${provider_statuses}" \
             "" 2>/dev/null || true
     fi
 
@@ -6939,7 +7354,8 @@ ${obs_ctx}"
     # ═══════════════════════════════════════════════════════════════════════════
     # HARDCODED PHASE LOGIC (fallback when YAML runtime not available)
     # ═══════════════════════════════════════════════════════════════════════════
-    local probe_synthesis grasp_consensus tangle_validation
+    local probe_synthesis grasp_consensus="" tangle_validation
+    local grasp_results_root="$RESULTS_DIR"
     local define_gate_output="" develop_gate_output=""
 
     # Phase 1: PROBE (Discover)
@@ -6989,12 +7405,11 @@ ${obs_ctx}"
         echo ""
         echo -e "${CYAN}[2/4] Starting GRASP phase (Define)...${NC}"
         echo ""
-        if ! grasp_define "$prompt" "$probe_synthesis"; then
+        if ! grasp_define "$prompt" "$probe_synthesis" grasp_consensus; then
             _abort_embrace_phase "grasp" "grasp_define returned non-zero" "$probe_synthesis"
             return 1
         fi
-        grasp_consensus=$(_latest_embrace_output "$RESULTS_DIR"/grasp-consensus-*.md)
-        if [[ -z "$grasp_consensus" ]]; then
+        if [[ -z "${grasp_consensus:-}" || ! -f "$grasp_consensus" ]]; then
             _abort_embrace_phase "grasp" "missing grasp consensus artifact (expected grasp-consensus-*.md)" "$probe_synthesis"
             return 1
         fi
@@ -7009,14 +7424,17 @@ ${obs_ctx}"
 
         OCTOPUS_COMPLETED_PHASES=2
         _write_embrace_session_state "grasp" "completed"
-        save_session_checkpoint "grasp" "completed" "$grasp_consensus"
+        save_session_checkpoint "grasp" "completed" "$grasp_consensus" "$grasp_results_root"
         handle_autonomy_checkpoint "grasp" "completed"
         sleep 1
     else
-        grasp_consensus=$(get_phase_output "grasp")
-        [[ -z "$grasp_consensus" ]] && grasp_consensus=$(_latest_embrace_output "$RESULTS_DIR"/grasp-consensus-*.md)
+        local grasp_checkpoint saved_results_root
+        grasp_checkpoint=$(get_phase_checkpoint "grasp") || grasp_checkpoint=""
+        grasp_consensus=$(jq -r '.output | strings' <<< "$grasp_checkpoint") || grasp_consensus=""
+        saved_results_root=$(jq -r '.results_root | strings' <<< "$grasp_checkpoint") || saved_results_root=""
+        grasp_results_root="${saved_results_root:-$grasp_results_root}"
         if [[ -z "$grasp_consensus" || ! -f "$grasp_consensus" ]]; then
-            _abort_embrace_phase "grasp" "resume requested but grasp consensus artifact is missing" "$probe_synthesis"
+            _abort_embrace_phase "grasp" "resume requested but the saved Grasp consensus is missing; rerun Embrace from the start" "$probe_synthesis"
             return 1
         fi
         log INFO "Skipping grasp phase (resuming)"
@@ -7049,7 +7467,7 @@ ${obs_ctx}"
         echo ""
         echo -e "${CYAN}[3/4] Starting TANGLE phase (Develop)...${NC}"
         echo ""
-        if ! tangle_develop "$prompt" "$grasp_consensus"; then
+        if ! tangle_develop "$prompt" "$grasp_consensus" "$grasp_results_root"; then
             tangle_validation=$(_latest_embrace_output "$RESULTS_DIR"/tangle-validation-*.md)
             _abort_embrace_phase "tangle" "tangle_develop returned non-zero" "$tangle_validation"
             return 1

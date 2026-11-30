@@ -12,13 +12,28 @@ _OCTOPUS_MODELS_LOADED=true
 # Format: context_k|tools|images|reasoning|provider|tier|status
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Published snapshots share the base model's metadata and pricing. Match exact
+# IDs so an unknown date or custom model keeps its own identity.
+_octo_openai_snapshot_base() {
+    case "$1" in
+        gpt-5.4-2026-03-05|gpt-5.4-pro-2026-03-05) printf '%s\n' "${1%-2026-03-05}" ;;
+        gpt-5.5-2026-04-23|gpt-5.5-pro-2026-04-23) printf '%s\n' "${1%-2026-04-23}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
 # Get model capabilities metadata
 # Returns: context_k|tools|images|reasoning|provider|tier|status
 _octo_get_model_catalog_raw() {
     local model="$1"
     case "$model" in
+        gpt-5.4-*-*-*|gpt-5.5-*-*-*) model="$(_octo_openai_snapshot_base "$model")" ;;
+    esac
+    case "$model" in
         # OpenAI GPT-6 and GPT-5.x. Context values describe API model limits;
         # dispatch applies the configured transport ceiling separately.
+        gpt-6.2-astra)          echo "1050|yes|yes|yes|codex|premium|active" ;;
+        gpt-6.2-sol)            echo "1050|yes|yes|yes|codex|standard|active" ;;
         gpt-6-astra)            echo "1050|yes|yes|yes|codex|premium|limited" ;;
         gpt-6.1-sol)            echo "1050|yes|yes|yes|codex|standard|active" ;;
         gpt-6.1-terra)          echo "1050|yes|yes|yes|codex|standard|active" ;;
@@ -27,10 +42,10 @@ _octo_get_model_catalog_raw() {
         gpt-5.6|gpt-5.6-sol)    echo "1050|yes|yes|yes|codex|premium|active" ;;
         gpt-5.6-terra)          echo "1050|yes|yes|yes|codex|standard|active" ;;
         gpt-5.6-luna)           echo "1050|yes|yes|yes|codex|budget|active" ;;
-        gpt-5.5)                echo "400|yes|yes|no|codex|premium|active" ;;
-        gpt-5.5-pro)            echo "400|yes|yes|no|codex|premium|active" ;;
-        gpt-5.4)                echo "400|yes|yes|no|codex|premium|active" ;;
-        gpt-5.4-pro)            echo "400|yes|yes|no|codex|premium|active" ;;
+        gpt-5.5)                echo "1050|yes|yes|yes|codex|premium|active" ;;
+        gpt-5.5-pro)            echo "1050|yes|yes|yes|codex|premium|active" ;;
+        gpt-5.4)                echo "1050|yes|yes|yes|codex|premium|active" ;;
+        gpt-5.4-pro)            echo "1050|yes|yes|yes|codex|premium|active" ;;
         gpt-5.3-codex)          echo "400|yes|yes|no|codex|standard|active" ;;
         gpt-5.3-codex-spark)    echo "128|yes|no|no|codex|standard|active" ;;
         gpt-5.2-codex)          echo "400|yes|yes|no|codex|standard|active" ;;
@@ -83,11 +98,12 @@ _octo_get_model_catalog_raw() {
         anthropic/claude-sonnet-4.6) echo "1000|yes|yes|no|orcarouter|standard|active" ;;
         anthropic/claude-opus-4.8)   echo "1000|yes|yes|yes|orcarouter|premium|active" ;;
         anthropic/claude-haiku-4.5)  echo "200|yes|yes|yes|orcarouter|budget|active" ;;
-        # OpenCode (multi-provider router — models use opencode/<model> namespace)
-        opencode/deepseek-v4-flash-free) echo "128|yes|no|no|opencode|budget|active" ;;
-        opencode/gpt-5.4)       echo "400|yes|yes|no|opencode|premium|active" ;;
+        # OpenCode limits and capabilities: https://opencode.ai/inference/v1/models
+        # Checked 2026-11-24; context_k is the provider context, not a CLI ceiling.
+        opencode/deepseek-v4.1-flash-free) echo "200|yes|yes|yes|opencode|budget|active" ;;
+        opencode/gpt-5.4)       echo "1050|yes|yes|yes|opencode|premium|active" ;;
         opencode/gpt-5.4-mini)  echo "400|yes|yes|yes|opencode|budget|active" ;;
-        opencode/glm-5.1)       echo "203|yes|no|no|opencode|standard|active" ;;
+        opencode/glm-5.3)       echo "1000|yes|no|yes|opencode|standard|active" ;;
         # Perplexity
         sonar-pro)              echo "128|no|no|no|perplexity|standard|active" ;;
         sonar)                  echo "128|no|no|no|perplexity|budget|active" ;;
@@ -135,6 +151,13 @@ octo_model_canonical_id() {
     printf '%s\n' "$model"
 }
 
+# Share tariffs without changing the canonical identity used by routing.
+octo_model_pricing_id() {
+    local model
+    model="$(octo_model_canonical_id "$1")" || return 1
+    _octo_openai_snapshot_base "$model"
+}
+
 get_model_catalog() {
     local model raw
     model="${1:-}"
@@ -151,6 +174,18 @@ get_model_catalog() {
         return 0
     fi
 
+    # Routing preferences keep the gateway's limits. Canonicalizing first
+    # would discard a gateway override in favor of the native model record.
+    case "$model" in
+        *:nitro|*:floor)
+            raw="$(_octo_get_model_catalog_raw "${model%:*}")"
+            if [[ "$raw" != *"|unknown" ]]; then
+                printf '%s\n' "$raw"
+                return 0
+            fi
+            ;;
+    esac
+
     model="$(octo_model_canonical_id "$model")" || return 1
     _octo_get_model_catalog_raw "$model"
 }
@@ -162,9 +197,18 @@ get_model_policy() {
     local model
     model="$(octo_model_canonical_id "$1")" || return 1
     case "$model" in
+        gpt-5.4-*-*-*|gpt-5.5-*-*-*)
+            if [[ "$model" != "$(_octo_openai_snapshot_base "$model")" ]]; then
+                echo "explicit|no|0|0|general"
+                return 0
+            fi
+            ;;
+    esac
+    case "$model" in
         claude-fable-5-2) echo "explicit|no|0|0|general" ;;
         claude-fable-5-1) echo "explicit|no|0|1|general" ;;
         claude-fable-5)   echo "explicit|no|0|0|general" ;;
+        gpt-6.2-astra|gpt-6.2-sol) echo "explicit|no|0|0|general" ;;
         gpt-6-astra)      echo "explicit|no|0|1|limited" ;;
         *)
             if [[ "$(get_model_catalog "$model")" == *"|unknown" ]]; then
@@ -279,6 +323,8 @@ octo_model_family() {
 # must use this instead of maintaining another hand-written catalog.
 octo_model_ids() {
     cat <<'EOF'
+gpt-6.2-astra
+gpt-6.2-sol
 gpt-6-astra
 gpt-6.1-sol
 gpt-6.1-terra
@@ -330,10 +376,10 @@ z-ai/glm-5
 moonshotai/kimi-k2.5
 deepseek/deepseek-v4-pro
 deepseek/deepseek-r1-0528
-opencode/deepseek-v4-flash-free
+opencode/deepseek-v4.1-flash-free
 opencode/gpt-5.4
 opencode/gpt-5.4-mini
-opencode/glm-5.1
+opencode/glm-5.3
 sonar-pro
 sonar
 EOF

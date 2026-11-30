@@ -53,6 +53,10 @@ Architecture is named `octopus-architecture`; the other direct methods include
 
 ## Completion and publication recovery
 
+Discover saves the synthesis summary and context before recording completion.
+If a write fails, inspect the reported state operation and keep the synthesis
+artifact for recovery before retrying the phase.
+
 Develop stops at the first failed implementation decision, context or metrics
 write. It also stops if the post-development checkpoint or either completion
 state write fails. Inspect earlier successful writes and any existing checkpoint
@@ -80,6 +84,10 @@ Sonnet model name cannot substitute for that native route. Missing, empty or
 symlinked Sonnet artifacts stop a claimed host success from satisfying the gate.
 
 ## Review and compaction recovery
+
+Verification checks the synthesis file returned by the current run. A missing,
+empty, or headings-only synthesis stops completion. When you explicitly reuse
+a saved result, verification checks that selected result.
 
 Branch completion dispatches the configured `code-reviewer` persona and waits
 for its completed answer. The quick review covers the complete committed text
@@ -109,6 +117,24 @@ archive. LESSONS.md remains outside the archive.
 Quick shipping audits inspect both changed blob revisions for binary bytes,
 including bytes hidden by forced-text attributes or outside patch context.
 Changed binary content needs a separate complete review before shipping.
+
+The Ship audit gives Deliver the committed diff and the corresponding repository,
+base, and head. Deliver excludes earlier phase artifacts in this mode. Read the
+validated report and check which source the reviewers covered before shipping.
+
+Spec keeps the selected feature, runtime directory, and research run ID together
+across shell calls. When resuming a later step, restore the same assignments so
+verification selects the report from that research run.
+
+Spec reports the retained draft if publication fails. If publication succeeds
+and a required workflow state write fails, it reports the published artifact
+or pointer and the failed operation. Inspect the saved state before retrying.
+If a provider usage counter cannot be saved, Spec warns and continues.
+
+Standalone Writing Plans runs resolve a new draft path through Octopus plan
+storage and report that path after saving. A calling workflow can supply its
+own destination and publication steps. If the host cannot save the draft, it
+shows the draft in the conversation and identifies it as unsaved.
 
 Shipping checkpoints require the repository and clean commit recorded by the
 completed audit. Later source changes require a fresh audit. The tag names that
@@ -180,6 +206,13 @@ work out of ready state. Claims use the configured tracker's atomic operation an
 are read back before editing. If the tracker fails, Octopus saves an explicitly
 unfiled proposal rather than inventing IDs.
 
+## Work Slicing trackers
+
+Work Slicing uses the tracker you select or the one configured for the current
+project. It confirms the destination before filing. If filing stops after
+creating some tickets, the proposal retains their IDs and records which blocker
+links or tickets still need to be filed.
+
 ## Bounded prototypes
 
 `skill-prototype` answers one question within a deadline. It records the
@@ -187,6 +220,31 @@ hypothesis, artifact path, source revision, observations, verdict, and artifact
 disposition. Native read-only plan mode can propose a prototype but cannot write
 or launch one. A prototype choice does not authorize provider calls, deployment,
 browser login, or repository rewrites.
+
+## Tangle provider and write-scope checks
+
+Use an absolute `plan:` path for an explicit plan outside the project.
+Develop reviews that plan and checks that it still matches before launching
+implementation. An Embrace resume reuses the Grasp result recorded in its
+checkpoint, including when the results directory changes between sessions.
+
+Structured task plans may omit empty scope lists. Coding tasks still need at
+least one declared file to change or create.
+
+Develop can try the next allowed provider when a subtask's assigned provider
+is unavailable before launch. A launch without a confirmed worker ID stops
+the run unless the launcher confirms a refusal before starting a worker.
+Review corrections select an available implementer from the allowed providers.
+
+Tangle selects providers for coding and reasoning subtasks from
+`OCTO_ALLOWED_PROVIDERS` when that allowlist is set. If a required subtask
+type has no permitted route, the run reports the missing type
+before dispatching any subtask.
+
+If a subtask changes paths outside its declared write scopes, the write-scope
+pre-gate records the paths in the validation report. The scope-contract finding
+quotes up to 20 paths and gives the count of the remaining paths. Use the
+validation report to inspect the complete list.
 
 ## Offline routing preview
 

@@ -242,8 +242,10 @@ The helper follows a redirect only within the same scheme, host and port and
 refuses a cross-origin redirect, so the key is never sent to another origin.
 
 With `OCTOPUS_PREFLIGHT_PROBE=1`, live readiness calls `GET /v1/models` on the
-proxy. A 401 or 403 reports `auth-invalid`, 402 or 429 reports `quota`, and an
-unreachable proxy fails open as with the other probed gateways.
+proxy. HTTP 401 reports `auth-invalid`. HTTP 402 or 429 reports `quota`.
+A 403 leaves chat dispatch eligible because the proxy can restrict model
+listing separately from chat completions. An unreachable proxy also leaves
+dispatch eligible.
 
 Read-only roles disable local tools. The isolated child receives only
 `LITELLM_API_KEY` and the helper's approved runtime settings. This provider is
@@ -396,6 +398,19 @@ not been validated inside this boundary. There is no
 unconfined fallback. Existing configuration and credentials are not copied or
 rewritten. These mounts protect persistent configuration; they do not prevent a
 worker from damaging an auth file it can refresh, or hide readable credentials.
+
+Implementer seats in pnpm 10 projects can install already cached packages
+with `pnpm install --offline`. Tangle gives the sandboxed process private
+temporary mounts over the default store's existing `v10/projects` and
+`v10/tmp` directories, and pins that store inside the sandbox. Package files
+remain read-only. Tangle derives the Linux default from `PNPM_HOME`,
+`XDG_DATA_HOME`, or `HOME` without running pnpm before confinement. The
+worktree root must have `pnpm-lock.yaml`, and Node and `pnpm` must be on
+`PATH`. Tangle leaves store selection to pnpm when the home store is on a
+different filesystem from the worktree. Custom store settings, configuration
+redirects, and stores in `/tmp` or overlapping the worktree or result channel
+also skip these mounts. For Codex with the workspace-write sandbox, only the
+two private bookkeeping directories are added to its writable roots.
 
 Codex also needs permission to start its own sandbox inside Bubblewrap. An
 outer Bubblewrap probe can pass while host AppArmor policy denies the nested

@@ -135,6 +135,10 @@ instruction; it is not an `orchestrate.sh` command-line flag.
 | `octopus status --run RUN_ID --json` | Read a schema-versioned v10 run manifest without provider calls |
 | `octopus explain --run RUN_ID` | Explain contribution, degradation, skip, or failure decisions from durable artifacts |
 
+Ask the Status skill for progress in the current checkout. It reads the project
+dashboard when available and falls back to the saved workflow, phase, and
+blockers when project persistence is disabled.
+
 ### Legacy aliases
 
 | Command | Description |
@@ -533,6 +537,7 @@ Discovery phase — Multi-AI research and exploration.
 - Relevance-aware synthesis with quality ranking (v8.49.0+)
 - Minority opinion preservation — surfaces dissenting views
 - Saves a local run manifest and source ledger so interrupted research can be resumed
+- Carries the current report path across shell calls and shows the full path with the findings
 - Mechanically checks cited source IDs, quoted text, numeric claims, and source independence
 - Applies bounded public-HTTPS fetching with redirect and response-size checks
 - Shows visual indicator: 🐙 🔍
@@ -557,6 +562,8 @@ Definition phase — Clarify requirements and scope with multi-AI consensus.
 **What it does:**
 - Multi-AI consensus on problem definition
 - Identifies success criteria, constraints, and non-goals
+- Credits the provider that wrote the consensus in the report and summary
+- Requires the validated report to remain readable before recording completion
 - Optional multi-LLM debate gate before finalizing
 - Shows visual indicator: 🐙 🎯
 
@@ -611,6 +618,16 @@ Delivery phase — Validation, quality assurance, and PR comment posting.
 - **Auto-posts review findings as PR comments** when an open PR is detected (v8.44.0+)
 - Shows visual indicator: 🐙 ✅
 
+Deliver stops before recording completion or preparing a PR summary if it
+cannot read the report validated for the current run.
+
+When delivery runs documentation sync, the doc-sync commit contains only the
+files changed during that run. Files with pre-existing edits are skipped.
+Unrelated staged changes stay in the index.
+If the current branch has an open pull request, Doc Sync adds a documentation
+summary to the description. A repeat run updates the same section. If Doc Sync
+detects that the description changed while it was working, it asks you to retry.
+
 **Natural language triggers:**
 - `octo validate X`
 - `octo audit Z`
@@ -631,6 +648,7 @@ Intelligent plan builder — creates strategic execution plans without executing
 - Captures comprehensive intent via 5 structured questions (goal, knowledge level, constraints, timeline, success criteria)
 - Analyzes requirements and generates a weighted execution strategy
 - Saves every plan and intent contract to a unique resolved run directory: `<project-root>/.octo/plans/<run-id>/` in a project, or `~/.claude-octopus/sessions/<session-id>/plans/<run-id>/` elsewhere. It never writes loose artifacts into `~/.claude/`.
+- Records task allocation and escalation decisions in the intent contract, including when the task is assigned to a human
 - Offers to execute immediately with `/octo:embrace` or save for later
 
 **When to use:** When you want to think through a complex task before committing to execution. Use `/octo:embrace` to execute a plan.
@@ -733,11 +751,14 @@ AI Debate Hub — structured debates between Claude and available external provi
 |------|-------------|
 | `-r N`, `--rounds N` | Number of debate rounds (default: 2) |
 | `-d STYLE`, `--debate-style STYLE` | `quick`, `thorough`, `adversarial`, `collaborative` |
+| `--mode MODE` | `cross-critique` or `blinded`. In blinded mode, the moderator saves independent analyses before reading advisor responses. |
 
 **What it does:**
 - Claude, Antigravity CLI, and Codex CLI debate the topic
 - Claude acts as both participant and moderator
 - Anti-sycophancy gate prevents consensus from forming too easily
+- Requests one elaboration for a low-scoring answer and checks the reply before using it in synthesis
+- Reports incomplete rounds when fewer than two providers have accepted answers
 - Produces synthesis with concrete recommendation
 
 **Natural language triggers:**
@@ -856,7 +877,12 @@ NLSpec authoring — structured specification from multi-AI research.
 - Multi-AI research (Claude + Antigravity + Codex) on the domain
 - Generates structured NLSpec: behaviors, actors, constraints, acceptance criteria
 - Completeness validation with scoring
+- Gives a fresh reader the draft to flag missing references, unclear requirements, or first-step questions
 - Saves specification file for downstream workflows (e.g., `/octo:factory`)
+
+Spec shows whether Codex and Antigravity are available, need setup, or are
+missing. If the readiness check fails or neither provider is available, run
+`/octo:setup` before retrying Spec.
 
 **When to use:** Starting a new project from scratch, defining requirements before implementation, creating a specification for handoff.
 
@@ -901,6 +927,12 @@ Two-stage review pipeline: spec compliance then code quality.
 3. **Stage 2 — Code Quality**: Stub detection and quality review
 4. **Combined report**: Unified verdict with PR comment posting when applicable
 
+Stage 2 saves the admitted staged diff in a private directory and gives that
+same snapshot to the local reviewer and each available external reviewer.
+An external review stays incomplete if the input exceeds the provider's
+prompt limit or the provider fails to return an answer. If you stage more
+changes, run Staged Review again.
+
 **When to use:** After completing a feature with a defined spec, before merging. More thorough than `/octo:review`.
 
 ---
@@ -922,6 +954,15 @@ Enhanced multi-LLM or adversarial security audit with OWASP compliance and vulne
 - Authentication and authorization review
 - Input validation and injection checks
 - Red team analysis (adversarial testing)
+
+---
+
+### Deep supply-chain review
+
+Run the `octopus-security-audit` skill in Deep mode to check local Claude Code
+and Codex installations. It lists plugin and marketplace metadata paths and
+flags skill files whose contents match `exec`, `eval`, or `bash -c` patterns.
+Review custom skill directories and linked skills separately.
 
 ---
 
@@ -972,10 +1013,17 @@ Team of Teams — decompose compound tasks across independent Claude instances.
 /octo:parallel create CI/CD pipeline with testing, linting, and deployment stages
 ```
 
+In Codex, invoke the installed `$flow-parallel` skill for the same workflow.
+
 **What it does:**
-- Generates a Work Breakdown Structure (WBS) decomposing the task into independent work packages
+- Validates the Work Breakdown Structure before launching workers. Parallel stops
+  when the plan is missing, unreadable, or invalid, or when a work package lacks
+  its instructions or launch script. Parallel keeps using the validated plan
+  throughout execution.
 - Each work package runs as a separate `claude -p` process with its own git worktree (v8.44.0+)
-- Each worker gets the full Octopus plugin (Double Diamond, agents, quality gates)
+- Each worker explicitly loads the Octopus plugin, including workers started
+  from Codex. If Parallel cannot verify the plugin directory, it marks the
+  package failed before creating its worktree.
 - Parallel execution with staggered launch
 - Agents tracked in registry with PR lifecycle management (v8.44.0+)
 - Reaction engine auto-handles CI failures and review comments (v8.45.0+)
@@ -1004,6 +1052,12 @@ Dark Factory Mode — spec-in, software-out autonomous pipeline.
 7. Repeats if target not met (up to configured limit)
 8. Produces final delivery report
 
+The Factory command and skill ask for explicit cost approval before provider
+dispatch. Choose the non-interactive approval option to run with `--ci`.
+
+Each Factory invocation writes its evidence to a separate run directory.
+Factory stops before parsing the spec if it cannot create that directory.
+
 Factory requires at least two structured scenarios with usable bodies before
 implementation, including an independent holdout. Failed providers cannot supply
 scenario evidence. Implementation, evaluation and evidence-write failures stop
@@ -1014,6 +1068,10 @@ Satisfaction scoring requires one value from 0 to 1 for each dimension. Failed o
 empty evaluator calls try the existing fallback; missing, duplicate or malformed
 dimension scores stop completion without a score record. A remediation retry
 invalidates the previous attempt's score before changing or re-evaluating source.
+
+Factory stops if it cannot save the final report or record the run as completed.
+If it saved the report before the state write failed, the report stays in the
+run folder.
 
 **Cost:** ~20–30 agent calls (~$0.50–2.00). Requires confirmation before starting.
 
@@ -1123,6 +1181,10 @@ Slide deck generator from briefs, research, or topic descriptions.
 3. **Outline** — Slide-by-slide structure for your approval
 4. **PPTX** — Rendered PowerPoint file
 
+Add `--red-team` for a stakeholder objection pass before outline approval.
+The readiness check uses your confirmed deck question and allowed provider
+list. Advisor calls require your consent.
+
 **Tip:** Run `/octo:discover [topic]` first for research-heavy presentations, then pipe the output to `/octo:deck`.
 
 ---
@@ -1141,7 +1203,8 @@ Content analysis pipeline — extract patterns and anatomy guides from URLs.
 1. Fetches and validates content from URLs
 2. Deconstructs patterns: structure, psychology, mechanics
 3. Synthesizes findings into a reusable anatomy guide
-4. Generates interview questions for content recreation
+4. Generates interview questions and saves them in the session as
+   `content-interview-{timestamp}.md`
 
 ---
 
@@ -1213,7 +1276,10 @@ Full UI/UX design workflow with BM25 design intelligence and optional Figma inte
 - 🎨 Figma MCP — Design context when a Figma URL is provided
 - 🧩 shadcn MCP — Component suggestions when available
 
-**Multi-LLM adversarial design critique** (v8.43.0+): Between Define and Develop phases, Claude plus available external providers review the proposed design direction independently, issues are triaged, and fixes are applied before tokens/components are generated.
+**Multi-LLM design critique**: Between Define and Develop, the host and any
+available external reviewers allowed by the current provider allowlist review
+the proposed design. If no external reviewer is eligible, the host can do the
+review alone. Address the findings before generating tokens or components.
 
 ---
 
@@ -1602,7 +1668,9 @@ it as a source. Ordinary natural-language prompts do not auto-activate them.
 
 ### `Status`
 
-Show where you are in the workflow and what to do next.
+Show where you are in the workflow and what to do next. Status uses the
+installed plugin to read `.octo/STATE.md` in the current project. If state
+cannot be read, it reports the error before displaying a dashboard.
 
 **Invocation:** Select the skill explicitly; example requests include "show status", "where am I", "what's next", "progress", and "what have I been working on".
 
@@ -1621,7 +1689,7 @@ Pick up where you left off from a previous session.
 **Invocation:** Skill-based — triggered by: "resume", "continue", "pick up where I left off", "what was I doing", "restore session"
 
 **Behavior:**
-1. Reads `.octo/STATE.md` for current position
+1. Uses the installed project-state helper to read `.octo/STATE.md` when available
 2. Loads context using adaptive tier
 3. Shows restoration summary
 4. Suggests next action
@@ -1656,6 +1724,10 @@ Track blockers, bugs, and gaps across sessions.
 - Show details: `show <id>`
 
 **Issue ID format:** `ISS-YYYYMMDD-NNN`
+
+The skill creates `.octo/ISSUES.md` from the installed template on first use
+and preserves an existing ledger. Pass the exact ID from Open Issues to
+`resolve` to move that issue into the Resolved table.
 
 **Severity levels:** critical, high, medium, low
 

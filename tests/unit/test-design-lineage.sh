@@ -138,7 +138,7 @@ assert_contains "$SKILL_CONTENT" "flow-develop" "discovery: integration with flo
 
 assert_contains "$SKILL_CONTENT" "git rev-parse --abbrev-ref HEAD" "branch tracking: git branch detection documented"
 
-assert_contains "$SKILL_CONTENT" "tr '/' '-'" "branch tracking: slash sanitization documented"
+assert_contains "$SKILL_CONTENT" "slashes replaced with dashes" "branch tracking: slash sanitization documented"
 
 # ── Immutability rule ────────────────────────────────────────────────────────
 
@@ -176,4 +176,241 @@ assert_not_contains "$SKILL_CONTENT" "gstack" "no attribution: does not referenc
 assert_not_contains "$SKILL_CONTENT" "office-hours" "no attribution: does not reference office-hours"
 
 assert_not_contains "$SKILL_CONTENT" "github\.com/[a-z].*source" "no attribution: no source repo references"
+# Execute the actual revision-selection recipe with two distinct branches
+# whose legacy filename slugs are identical.
+fixture="$TEST_TMP_DIR/branch-identity"
+mkdir -p "$fixture/project" "$fixture/home"
+git -C "$fixture/project" init -q
+git -C "$fixture/project" symbolic-ref HEAD refs/heads/feature/auth
+git -C "$fixture/project" -c user.name=Test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+    commit -q --allow-empty -m "Initial commit"
+mkdir -p "$fixture/plain" "$fixture/unborn"
+git -C "$fixture/unborn" init -q
+designs_dir="$fixture/home/.claude-octopus/designs/project"
+mkdir -p "$designs_dir"
+write_design() {
+    printf '%s\n' '---' "branch: $2" '---' "$3" > "$designs_dir/$1"
+}
+older="reviewer-feature-auth-design-20260101-010101.md"
+current="reviewer-feature-auth-design-20260102-010101.md"
+other="reviewer-feature-auth-design-20260103-010101.md"
+write_design "$older" 'feature/auth' 'Older design'
+write_design "$current" 'feature/auth' 'Latest matching design'
+write_design "$other" 'feature-auth' $'Unrelated design\nbranch: feature/auth'
+touch -t 202601010101 "$designs_dir/$older"
+touch -t 202601020101 "$designs_dir/$current"
+touch -t 202601030101 "$designs_dir/$other"
+
+design_recipe() {
+    awk -v step="$2" -v recipe="${3:-1}" '
+        /^## Step / {
+            if (section) exit
+            section = index($0, "## Step " step ":") == 1
+        }
+        section && /^```bash$/ { block = ++count == recipe; next }
+        block && /^```$/ { exit }
+        block { print }
+    ' "$1"
+}
+
+for tree in skills .claude/skills codex-skills; do
+    skill="$PROJECT_ROOT/$tree/skill-design-lineage/SKILL.md"
+    save=$(design_recipe "$skill" 1)
+    lookup=$(design_recipe "$skill" 3)
+    walk=$(design_recipe "$skill" 3 2)
+    discovery=$(design_recipe "$skill" 4)
+
+    for project in plain unborn project; do
+        expected_branch=no-branch
+        if [[ "$project" == project ]]; then
+            expected_branch=feature/auth
+        fi
+        expected_slug=${expected_branch//\//-}
+        test_case "$tree saves and finds a design on $expected_branch ($project fixture)"
+        if (
+            cd "$fixture/$project" || exit 1
+            export HOME="$fixture/$tree-$project-home" USER=reviewer
+            export GIT_CEILING_DIRECTORIES="$fixture"
+            output=$(bash -c "$save") || exit 1
+            saved_path=${output#Design saved to }
+            expected_prefix="$HOME/.claude-octopus/designs/$project/reviewer-$expected_slug-design-"
+            [[ "$saved_path" == "$expected_prefix"*.md ]] || exit 1
+            grep -Fxq "branch: $expected_branch" "$saved_path" || exit 1
+            chosen=$(bash -c "$lookup"$'\nprintf "%s" "$SUPERSEDES"') || exit 1
+            [[ "$chosen" == "${saved_path##*/}" ]]
+        ); then
+            test_pass
+        else
+            test_fail "expected a filename for $expected_branch and matching revision lookup"
+        fi
+    done
+
+    test_case "$tree preserves all designs when saves share a timestamp"
+    if (
+        cd "$fixture/project" || exit 1
+        export HOME="$fixture/$tree-save-home" USER=reviewer
+        export DESIGNS_DIR="$HOME/.claude-octopus/designs/project"
+        first="$DESIGNS_DIR/reviewer-feature-auth-design-20260401-010101.md"
+        date() {
+            case "$2" in
+                +%Y%m%d-%H%M%S) printf '%s\n' '20260401-010101' ;;
+                +%Y-%m-%dT%H:%M:%SZ) printf '%s\n' '2026-04-01T01:01:01Z' ;;
+                *) command date "$@" ;;
+            esac
+        }
+        export -f date
+        output=$(bash -c "$save") || exit 1
+        [[ "$output" == "Design saved to $first" ]] || exit 1
+        original=$(cat "$first") || exit 1
+        save_and_walk="$save"$'\n'"$walk"
+        SUPERSEDES="${first##*/}" bash -c "$save_and_walk" > "$HOME/first-history" &
+        save_pid=$!
+        SUPERSEDES="${first##*/}" bash -c "$save_and_walk" > "$HOME/second-history"
+        second_status=$?
+        wait "$save_pid" && [[ "$second_status" -eq 0 ]] || exit 1
+        [[ $(cat "$first") == "$original" ]] || exit 1
+        set -- "$DESIGNS_DIR"/*.md
+        [[ $# -eq 3 ]] || exit 1
+        for design in "$@"; do
+            [[ "$design" == "$first" ]] && continue
+            grep -Fxq "supersedes: ${first##*/}" "$design" || exit 1
+            grep -Fxq '## Open Questions' "$design" || exit 1
+        done
+        for history in "$HOME/first-history" "$HOME/second-history"; do
+            saved_path=$(sed -n '1s/^Design saved to //p' "$history")
+            [[ -f "$saved_path" && "$saved_path" != "$first" ]] || exit 1
+            expected_history="${saved_path##*/}"$'\n'"${first##*/}"
+            [[ $(tail -n +2 "$history") == "$expected_history" ]] || exit 1
+        done
+        set -- "$DESIGNS_DIR"/.design-*
+        [[ ! -e "$1" ]]
+    ); then
+        test_pass
+    else
+        test_fail "same-timestamp saves lost a revision or walked the wrong history"
+    fi
+
+    test_case "$tree links the newest design on the exact branch"
+    if chosen=$(cd "$fixture/project" &&
+        HOME="$fixture/home" DESIGNS_DIR="$designs_dir" bash -c "$lookup"$'\nprintf "%s" "${SUPERSEDES:-}"') &&
+        [[ "$chosen" == "$current" ]]; then
+        test_pass
+    else
+        test_fail "expected $current, got ${chosen:-<none>}"
+    fi
+
+    history_dir="$fixture/$tree-history"
+    mkdir -p "$history_dir"
+    history_head=reviewer-feature-auth-design-20260103-010101.md
+    history_parent=reviewer-feature-auth-design-20260102-010101.md
+    history_other=reviewer-feature-auth-design-20260101-010101.md
+    printf '%s\n' '---' 'branch: feature/auth' '---' > "$history_dir/$history_other"
+    printf '%s\n' '---' 'branch: feature/auth' '---' \
+        "supersedes: $history_other" > "$history_dir/$history_parent"
+    printf '%s\n' '---' "supersedes: $history_parent" '---' \
+        "supersedes: $history_other" > "$history_dir/$history_head"
+
+    test_case "$tree history follows frontmatter links and ignores body text"
+    if history=$(DESIGNS_DIR="$history_dir" FILENAME="$history_head" bash -c "$walk") &&
+        [[ "$history" == "$history_head"$'\n'"$history_parent" ]]; then
+        test_pass
+    else
+        test_fail "expected the head and its metadata predecessor, got ${history:-<none>}"
+    fi
+
+    test_case "$tree history reports a revision cycle and stops"
+    printf '%s\n' '---' "supersedes: $history_head" '---' > "$history_dir/$history_parent"
+    printf '%s\n' '---' "supersedes: $history_parent" '---' > "$history_dir/$history_head"
+    if DESIGNS_DIR="$history_dir" FILENAME="$history_head" python3 -I -c '
+import subprocess
+import sys
+
+try:
+    result = subprocess.run(["bash", "-c", sys.argv[1]], stdout=subprocess.DEVNULL, timeout=2)
+except subprocess.TimeoutExpired:
+    sys.exit("Revision history timed out")
+sys.exit(result.returncode)
+' "$walk" 2> "$fixture/history-error"; then
+        test_fail "expected a failed history lookup for a cycle"
+    elif grep -Fq 'Revision history incomplete: cycle' "$fixture/history-error"; then
+        test_pass
+    else
+        test_fail "expected a cycle diagnostic before the timeout"
+    fi
+
+    test_case "$tree history reports a missing predecessor"
+    rm "$history_dir/$history_parent"
+    if DESIGNS_DIR="$history_dir" FILENAME="$history_head" bash -c "$walk" \
+        > "$fixture/history-out" 2> "$fixture/history-error"; then
+        test_fail "expected an incomplete history when a predecessor is missing"
+    elif [[ ! -s "$fixture/history-out" ]] &&
+        grep -Fq "Revision history incomplete: '$history_parent':" "$fixture/history-error"; then
+        test_pass
+    else
+        test_fail "expected a diagnostic naming the missing predecessor and no complete history"
+    fi
+
+    test_case "$tree reads only same-branch design context in newest-first order"
+    if discovered=$(cd "$fixture/project" &&
+        HOME="$fixture/home" bash -c "$lookup"$'\n'"$discovery"$'\nprintf "%s" "${DESIGN_CONTEXT:-}"') &&
+        [[ "$discovered" == *"$current"*"$older"*'Latest matching design'* && "$discovered" != *"$other"* ]]; then
+        test_pass
+    else
+        test_fail "workflow context included the wrong designs"
+    fi
+
+    test_case "$tree drift check lists only the newest design of each chain"
+    drift=$(design_recipe "$skill" 5)
+    drift_dir="$fixture/$tree-drift-home/.claude-octopus/designs/project"
+    mkdir -p "$drift_dir"
+    printf '%s\n' '---' 'branch: a' '---' > "$drift_dir/r-a-design-1.md"
+    printf '%s\n' '---' 'branch: a' 'supersedes: r-a-design-1.md' '---' > "$drift_dir/r-a-design-2.md"
+    printf '%s\n' '---' 'branch: b' '---' 'supersedes: r-a-design-2.md' > "$drift_dir/r-b-design-1.md"
+    touch -t 202601010101 "$drift_dir/r-a-design-1.md"
+    touch -t 202601020101 "$drift_dir/r-b-design-1.md"
+    touch -t 202601030101 "$drift_dir/r-a-design-2.md"
+    if listed=$(cd "$fixture/project" && HOME="$fixture/$tree-drift-home" bash -c "$drift") &&
+        [[ "$listed" == $'r-a-design-2.md\nr-b-design-1.md' ]]; then
+        test_pass
+    else
+        test_fail "expected the two chain heads newest first, got: ${listed:-<none>}"
+    fi
+
+    test_case "$tree drift check preserves a revision link when only the body is unreadable"
+    printf '\377\n' >> "$drift_dir/r-a-design-2.md"
+    touch -t 202601030101 "$drift_dir/r-a-design-2.md"
+    if listed=$(cd "$fixture/project" && HOME="$fixture/$tree-drift-home" bash -c "$drift") &&
+        [[ "$listed" == $'r-a-design-2.md\nr-b-design-1.md' ]]; then
+        test_pass
+    else
+        test_fail "unreadable body hid a revision link: ${listed:-<none>}"
+    fi
+
+    test_case "$tree drift check stops when an unreadable revision could hide a chain link"
+    printf '%s\n\377\n' '---' 'supersedes: r-a-design-1.md' > "$drift_dir/r-a-design-2.md"
+    if (cd "$fixture/project" && HOME="$fixture/$tree-drift-home" bash -c "$drift") \
+        > "$fixture/drift-out" 2> "$fixture/drift-error"; then
+        test_fail "expected discovery to stop at unreadable frontmatter"
+    elif [[ ! -s "$fixture/drift-out" ]] &&
+        grep -Fq "Incomplete: cannot read design metadata for 'r-a-design-2.md'" "$fixture/drift-error" &&
+        grep -Fq 'Revision chain selection incomplete' "$fixture/drift-error"; then
+        test_pass
+    else
+        test_fail "expected an incomplete revision diagnostic and no candidates"
+    fi
+
+    test_case "$tree drift report creates its directory and reserves unique paths"
+    report_recipe=$(design_recipe "$skill" 5 2)
+    if first_report=$(DESIGNS_DIR="$drift_dir" bash -c "$report_recipe") &&
+        second_report=$(DESIGNS_DIR="$drift_dir" bash -c "$report_recipe") &&
+        [[ "$first_report" == "$drift_dir/drift/"* && -f "$first_report" &&
+           "$second_report" == "$drift_dir/drift/"* && -f "$second_report" &&
+           "$first_report" != "$second_report" ]]; then
+        test_pass
+    else
+        test_fail "drift reports did not reserve separate files under the design directory"
+    fi
+done
+
 test_summary

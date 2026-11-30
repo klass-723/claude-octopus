@@ -30,6 +30,7 @@ pre_execution_contract:
 validation_gates:
   - orchestrate_sh_executed
   - output_artifact_exists
+codex_short_description: "Coordinate multiple providers for a compound task"
 ---
 
 # Claude Octopus - Multi-Tentacled Orchestrator
@@ -251,7 +252,7 @@ Provider values are `ok`, `unauthenticated`, `quota`, `not-installed`, or a spec
 
 ### Route based on the result
 
-If Claude Code is outdated, stop and show the version and update instructions reported by the command:
+If Claude Code is outdated, show the version and update instructions as a warning. Then use provider readiness to decide whether to continue.
 
 ```text
 CLAUDE_CODE_VERSION=2.1.13

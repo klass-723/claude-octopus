@@ -2,8 +2,8 @@
 # Hosts run a command's shell blocks in the user's login shell: Claude Code's
 # Bash tool uses zsh on macOS. Libraries that need bash refuse any other shell,
 # and every block that loads one, or calls one of its functions, runs itself
-# under bash through one fixed wrapper. Under bash the wrapper evaluates the
-# block in place, so state shared with neighbouring blocks is unchanged.
+# under bash. Blocks that share shell state use an in-place wrapper under
+# Bash. Standalone blocks can start a fresh Bash process.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,6 +75,7 @@ import textwrap
 root = pathlib.Path(sys.argv[1])
 libs = [root / lib for lib in sys.argv[2:]]
 wrapper = 'if [ -n "${BASH_VERSION:-}" ]; then eval "$(cat)"; else env "OCTO_ALLOWED_PROVIDERS=${OCTO_ALLOWED_PROVIDERS:-}" bash -c "$(cat)"; fi <<\'OCTO_BASH\''
+standalone_wrapper = 'OCTO_ALLOWED_PROVIDERS="${OCTO_ALLOWED_PROVIDERS:-}" bash <<\'OCTO_BASH\''
 
 lib_names = {lib.name for lib in libs}
 functions = {}
@@ -110,11 +111,12 @@ environment = {'HOME', 'TMPDIR', 'PATH'}
 environment_prefixes = ('CLAUDE_', 'CODEX_', 'OCTOPUS_', 'OCTO_')
 
 
-def unset_inputs(block):
-    body = block.split(wrapper, 1)[1].rsplit('OCTO_BASH', 1)[0]
+def unset_inputs(block, wrapper_line):
+    prefix, body = block.split(wrapper_line, 1)
+    body = body.rsplit('OCTO_BASH', 1)[0]
     body = nested_heredoc_re.sub('\n', body)
     assigned = set(assigned_re.findall(body)) | set(loop_re.findall(body))
-    assigned |= set(re.findall(r'(?m)^export ([A-Za-z_][A-Za-z0-9_]*)=', block.split(wrapper, 1)[0]))
+    assigned |= set(re.findall(r'(?m)^export ([A-Za-z_][A-Za-z0-9_]*)=', prefix))
     for names in read_re.findall(body):
         assigned |= {name for name in names.split()
                      if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name)}
@@ -145,14 +147,15 @@ for document in documents:
         where = f'{document.relative_to(root)}:{start + 1}'
         code = [line for line in block.split('\n')
                 if line.strip() and not line.lstrip().startswith('#')]
-        prefix = block.split(wrapper, 1)[0] if wrapper in block else ''
+        wrapper_line = next((line for line in (wrapper, standalone_wrapper) if line in code), None)
+        prefix = block.split(wrapper_line, 1)[0] if wrapper_line else ''
         prefix_code = [line for line in prefix.splitlines()
                        if line.strip() and not line.lstrip().startswith('#')]
-        wrapped = (wrapper in code and code[-1] == 'OCTO_BASH'
+        wrapped = (wrapper_line is not None and code[-1] == 'OCTO_BASH'
                    and all(re.match(r'^export [A-Za-z_][A-Za-z0-9_]*=', line)
                            for line in prefix_code))
         if wrapped:
-            missing = [name for name in unset_inputs(block)
+            missing = [name for name in unset_inputs(block, wrapper_line)
                        if 'Export' not in prose or f'`{name}`' not in prose]
             if missing:
                 problems.append(f'input: {where}: uses {", ".join(missing)} without setting it '
@@ -352,19 +355,27 @@ for source in ('.claude/skills/skill-debate/SKILL.md', 'skills/skill-debate/SKIL
     assert result.returncode == 0, (source, result.stderr)
     settings = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     assert settings.get('ROUNDS') == '3' and settings.get('STYLE') == 'thorough', (source, settings)
-    inputs = dict(settings, QUESTION="What's the cache?\nKeep $HOME literal", USER_GOAL='choose',
+    inputs = dict(settings, DEBATE_MODE='blinded', QUESTION="What's the cache?\nKeep $HOME literal", USER_GOAL='choose',
                   USER_PRIORITY='correctness', USER_CONSTRAINTS='offline')
-    for name in ('QUESTION', 'ROUNDS', 'STYLE', 'ADVISORS', 'USER_GOAL', 'USER_PRIORITY', 'USER_CONSTRAINTS'):
+    for name in ('QUESTION', 'ROUNDS', 'STYLE', 'DEBATE_MODE', 'ADVISORS',
+                 'USER_GOAL', 'USER_PRIORITY', 'USER_CONSTRAINTS'):
         assert re.search(rf'(?m)^{name}=', setup), (source, 'missing handoff', name)
         setup = re.sub(rf'(?m)^{name}=.*$', lambda match: name + '=' + shlex.quote(inputs[name]), setup)
     directory = scratch / ('setup-native' if source.startswith('.claude') else 'setup-generated')
     setup = re.sub(r'(?m)^DEBATE_BASE_DIR=.*$', lambda match: 'DEBATE_BASE_DIR=' + shlex.quote(str(directory)), setup)
     result = subprocess.run(['bash', '-c', setup], env=environment, capture_output=True, text=True)
     assert result.returncode == 0, (source, result.stderr)
-    state = json.loads((directory / '042-redis-vs-memcached/state.json').read_text())
+    handoff, separator, path = result.stdout.strip().partition('=')
+    assert (handoff, separator) == ('DEBATE_DIR', '='), (source, result.stdout)
+    debate = Path(path)
+    assert debate.parent == directory, (source, debate)
+    state = json.loads((debate / 'state.json').read_text())
+    assert state['debate_id'] == debate.name, (source, state)
     assert state['rounds_total'] == 3 and state['question'] == inputs['QUESTION'], (source, state)
+    assert state['mode'] == 'blinded', (source, state)
     assert state['advisors'] == ['codex', 'agy'] and state['user_context']['goal'] == 'choose', (source, state)
-    assert '**Style**: thorough' in (directory / '042-redis-vs-memcached/context.md').read_text()
+    context = (debate / 'context.md').read_text()
+    assert '**Style**: thorough' in context and '**Mode**: blinded' in context
 PY_HANDOFF
 then
     test_pass
@@ -393,8 +404,9 @@ for tree in ('.claude/skills', 'skills'):
 PY_ALLOWLIST
 then test_pass; else test_fail "the Bash child lost the explicit provider allowlist"; fi
 
-test_case "debate analysis quality and synthesis restore their directory in fresh shells"
+test_case "debate response reading, quality and synthesis restore their directory in fresh shells"
 if python3 -I - "$PROJECT_ROOT" "$TEST_TMP_DIR" <<'PY_ROUNDS'
+import json
 import os
 from pathlib import Path
 import re
@@ -411,6 +423,7 @@ for tree in ('.claude/skills', 'skills'):
         with tempfile.TemporaryDirectory(dir=sys.argv[2]) as temporary:
             directory = Path(temporary) / "quoted ' debate"
             (directory / 'rounds').mkdir(parents=True)
+            (directory / 'state.json').write_text(json.dumps({'mode': 'cross-critique', 'rounds_total': 1}))
             (directory / 'rounds/r001_codex.md').write_text('codex [source]\n```code\nanswer\n```\n')
             question = "What's the cache? Keep $HOME literal"
             for name, value in [('DEBATE_DIR', str(directory)), ('QUESTION', question)]:
@@ -424,7 +437,8 @@ for tree in ('.claude/skills', 'skills'):
                                     capture_output=True, text=True, timeout=5)
             assert result.returncode == 0, (tree, kind, result.stderr)
             if kind == 'analysis':
-                assert 'codex [source]' in result.stdout and (directory / 'rounds/r001_claude.md').is_file(), (tree, kind)
+                assert 'codex [source]' in result.stdout, (tree, kind, result.stdout)
+                assert not (directory / 'rounds/r001_claude.md').exists(), (tree, kind)
             elif kind == 'quality':
                 assert 'quality=75' in result.stdout, (tree, kind, result.stdout, result.stderr)
             else:

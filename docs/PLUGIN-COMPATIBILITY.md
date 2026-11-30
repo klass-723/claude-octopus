@@ -67,6 +67,10 @@ Python or other creation errors stop durable writes with an infrastructure
 failure. No additional Python package is needed. Optional event logging keeps
 its existing best-effort unlocked fallback when a lock cannot be acquired.
 
+Workflow JSON state also requires `python3` on PATH. A kernel lock on the state
+directory serializes each read, modify, and write operation. Writers time out
+if the lock stays busy and publish complete state through an atomic rename.
+
 ## Claude Code
 
 Architecture, TDD, debugging, and prototype skills remain explicit-only. Routine
@@ -86,6 +90,9 @@ that root `CLAUDE.md` is not loaded as plugin context is expected. Runtime
 instructions belong in skills and hooks, not that maintainer file.
 
 ## Codex
+
+Start with [the Codex getting-started guide](CODEX-START.md) for setup checks,
+workflow selection, and provider account costs.
 
 Generated Codex skills carry `policy.allow_implicit_invocation: false` for the
 same methods. Shared references, notices, setup helpers, and routing-preview
